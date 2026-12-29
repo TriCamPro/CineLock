@@ -1,0 +1,6 @@
+{
+  "name": "CineLock",
+  "description": "Offline-first AMOLED video player for music videos and MP4s with background audio playback, lock screen mini display, folder include/exclude rules, and strict privacy controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
