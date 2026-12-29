@@ -115,10 +115,11 @@ function getFallbackArtwork(): MediaImage[] {
 
   const results: MediaImage[] = [];
   if (typeof document !== 'undefined') {
-    const png192 = generateCineLockArtworkPng(192);
     const png512 = generateCineLockArtworkPng(512);
-    if (png192) results.push({ src: png192, sizes: '192x192', type: 'image/png' });
+    const png192 = generateCineLockArtworkPng(192);
+    // MediaSessionPlugin.java picks the first artwork entry and breaks, so put highest-res first
     if (png512) results.push({ src: png512, sizes: '512x512', type: 'image/png' });
+    if (png192) results.push({ src: png192, sizes: '192x192', type: 'image/png' });
   }
 
   if (results.length === 0 && typeof window !== 'undefined') {
@@ -160,6 +161,7 @@ export function useBackgroundPlayback({
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const keepAliveSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const lastNativePosSentRef = useRef<{ sec: number; at: number }>({ sec: -1, at: 0 });
 
   const releaseWakeLock = useCallback(async () => {
     const sentinel = wakeLockRef.current;
@@ -281,14 +283,21 @@ export function useBackgroundPlayback({
       }
 
       if (isNativeCapacitor()) {
-        try {
-          void NativeMediaSession.setPositionState({
-            duration: el.duration,
-            playbackRate: rate,
-            position: clampedPos,
-          }).catch(() => {});
-        } catch {
-          // Ignore native bridge failures
+        const now = Date.now();
+        const isJump =
+          overridePosition !== undefined ||
+          Math.abs(clampedPos - lastNativePosSentRef.current.sec) >= 2;
+        if (isJump || now - lastNativePosSentRef.current.at >= 900) {
+          lastNativePosSentRef.current = { sec: clampedPos, at: now };
+          try {
+            void NativeMediaSession.setPositionState({
+              duration: el.duration,
+              playbackRate: rate,
+              position: clampedPos,
+            }).catch(() => {});
+          } catch {
+            // Ignore native bridge failures
+          }
         }
       }
     },
