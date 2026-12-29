@@ -22,7 +22,12 @@ interface UseBackgroundPlaybackOptions {
   onExplicitPlay: () => void;
 }
 
-let cachedFallbackArtwork: MediaImage[] | null = null;
+const ARTWORK_SIZE = 128;
+const ARTWORK_JPEG_QUALITY = 0.7;
+
+let cachedFallbackArtwork: string | null = null;
+const downscaledThumbCache = new Map<string, string>();
+const MAX_THUMB_CACHE = 40;
 
 function isNativeCapacitor(): boolean {
   try {
@@ -32,15 +37,22 @@ function isNativeCapacitor(): boolean {
   }
 }
 
-function generateCineLockArtworkPng(size: number): string | null {
+/**
+ * Generates a lightweight 128x128 JPEG data URI of the CineLock icon
+ * so passing artwork across the Capacitor native bridge uses minimal memory/CPU.
+ */
+function getFallbackArtworkDataUri(): string | null {
+  if (cachedFallbackArtwork) return cachedFallbackArtwork;
+  if (typeof document === 'undefined') return null;
+
   try {
     const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
+    canvas.width = ARTWORK_SIZE;
+    canvas.height = ARTWORK_SIZE;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
 
-    const s = size / 512;
+    const s = ARTWORK_SIZE / 512;
     ctx.save();
     ctx.scale(s, s);
 
@@ -61,12 +73,6 @@ function generateCineLockArtworkPng(size: number): string | null {
       ctx.quadraticCurveTo(x, y, x + r, y);
       ctx.closePath();
     };
-
-    // Subtle electric-cyan bezel ring
-    drawRoundRect(24, 24, 464, 464, 96);
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.24)';
-    ctx.lineWidth = 6;
-    ctx.stroke();
 
     // White padlock shackle
     ctx.beginPath();
@@ -98,54 +104,91 @@ function generateCineLockArtworkPng(size: number): string | null {
     ctx.fill();
 
     ctx.restore();
-    return canvas.toDataURL('image/png');
+    cachedFallbackArtwork = canvas.toDataURL('image/jpeg', ARTWORK_JPEG_QUALITY);
+    return cachedFallbackArtwork;
   } catch {
     return null;
   }
 }
 
-/**
- * Generates cached base64 PNG data-URI artwork so Android's MediaStyle
- * notification always renders cleanly offline and inside Capacitor WebViews.
- */
-function getFallbackArtwork(): MediaImage[] {
-  if (cachedFallbackArtwork && cachedFallbackArtwork.length > 0) {
-    return cachedFallbackArtwork;
+function downscaleTo128Jpeg(src: string, cacheKey: string): Promise<string | null> {
+  const existing = downscaledThumbCache.get(cacheKey);
+  if (existing) return Promise.resolve(existing);
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve(null);
+  }
+  // Skip generating canvas thumbnails while app is hidden to save CPU/RAM
+  if (document.hidden) {
+    return Promise.resolve(null);
   }
 
-  const results: MediaImage[] = [];
-  if (typeof document !== 'undefined') {
-    const png512 = generateCineLockArtworkPng(512);
-    const png192 = generateCineLockArtworkPng(192);
-    // MediaSessionPlugin.java picks the first artwork entry and breaks, so put highest-res first
-    if (png512) results.push({ src: png512, sizes: '512x512', type: 'image/png' });
-    if (png192) results.push({ src: png192, sizes: '192x192', type: 'image/png' });
-  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = ARTWORK_SIZE;
+        canvas.height = ARTWORK_SIZE;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, ARTWORK_SIZE, ARTWORK_SIZE);
+        // Center-crop cover into 128x128 square
+        const iw = img.naturalWidth || ARTWORK_SIZE;
+        const ih = img.naturalHeight || ARTWORK_SIZE;
+        const scale = Math.max(ARTWORK_SIZE / iw, ARTWORK_SIZE / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(img, (ARTWORK_SIZE - dw) / 2, (ARTWORK_SIZE - dh) / 2, dw, dh);
+        const jpeg = canvas.toDataURL('image/jpeg', ARTWORK_JPEG_QUALITY);
+        if (downscaledThumbCache.size >= MAX_THUMB_CACHE) {
+          const oldest = downscaledThumbCache.keys().next().value;
+          if (oldest) downscaledThumbCache.delete(oldest);
+        }
+        downscaledThumbCache.set(cacheKey, jpeg);
+        resolve(jpeg);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
 
-  if (results.length === 0 && typeof window !== 'undefined') {
+function pushMetadata(metadata: {
+  title: string;
+  artist: string;
+  album: string;
+  artwork: MediaImage[];
+}) {
+  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
     try {
-      results.push({
-        src: new URL('./pwa-512x512.png', window.location.href).href,
-        sizes: '512x512',
-        type: 'image/png',
-      });
+      navigator.mediaSession.metadata = new MediaMetadata(metadata);
     } catch {
-      results.push({ src: './pwa-512x512.png', sizes: '512x512', type: 'image/png' });
+      // Older Android WebView fallback
     }
   }
 
-  cachedFallbackArtwork = results;
-  return results;
+  if (isNativeCapacitor()) {
+    try {
+      void NativeMediaSession.setMetadata(metadata).catch(() => {});
+    } catch {
+      // Ignore native bridge failures
+    }
+  }
 }
 
 /**
- * Bridges HTML5 <video> playback to:
- * 1) Standard Web `navigator.mediaSession` (Chrome/PWA/Desktop/Web Preview).
- * 2) Native Android `MediaSession` via `@capgo/capacitor-media-session`
- *    when running inside a Capacitor APK (foreground MediaStyle notification + lock screen).
- *
- * Note: `@capawesome-team/capacitor-media-session` is not published on npm;
- * `@capgo/capacitor-media-session` provides the matching native Capacitor 9 API.
+ * Low-overhead MediaSession controller for Android Capacitor APKs & browsers:
+ * - Only calls setMetadata once per track change using a lightweight 128x128 JPEG thumbnail.
+ * - Registers native & web action handlers once via stable callback refs.
+ * - Deduplicates setPlaybackState calls so identical states never hit the native bridge.
+ * - Only updates setPositionState on discrete events (play, pause, seeked, loadedmetadata, ratechange).
  */
 export function useBackgroundPlayback({
   videoRef,
@@ -161,7 +204,28 @@ export function useBackgroundPlayback({
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const keepAliveSourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const lastNativePosSentRef = useRef<{ sec: number; at: number }>({ sec: -1, at: 0 });
+
+  const lastPlaybackStateRef = useRef<MediaSessionPlaybackState | null>(null);
+  const lastMetadataKeyRef = useRef<string | null>(null);
+  const lastPosRef = useRef<{ duration: number; rate: number; position: number } | null>(null);
+  const activeVideoIdRef = useRef<string | null>(null);
+
+  // Keep latest handlers in refs so setActionHandler is registered only once
+  const handlersRef = useRef({
+    onPreviousTrack,
+    onNextTrack,
+    onSeek,
+    onExplicitPause,
+    onExplicitPlay,
+  });
+  handlersRef.current = {
+    onPreviousTrack,
+    onNextTrack,
+    onSeek,
+    onExplicitPause,
+    onExplicitPlay,
+  };
+  activeVideoIdRef.current = activeVideo?.id ?? null;
 
   const releaseWakeLock = useCallback(async () => {
     const sentinel = wakeLockRef.current;
@@ -244,6 +308,9 @@ export function useBackgroundPlayback({
   }, []);
 
   const setPlaybackState = useCallback((state: MediaSessionPlaybackState) => {
+    if (lastPlaybackStateRef.current === state) return;
+    lastPlaybackStateRef.current = state;
+
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = state;
@@ -261,14 +328,30 @@ export function useBackgroundPlayback({
     }
   }, []);
 
+  /**
+   * Call ONLY on discrete events: play, pause, seeked, loadedmetadata, ratechange.
+   * Android MediaSession interpolates the scrubber smoothly on its own.
+   */
   const syncPositionState = useCallback(
-    (overridePosition?: number) => {
+    (overridePosition?: number, force = false) => {
       const el = videoRef.current;
       if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
 
       const rawPos = overridePosition !== undefined ? overridePosition : el.currentTime;
       const clampedPos = Math.min(Math.max(Number.isFinite(rawPos) ? rawPos : 0, 0), el.duration);
       const rate = Number.isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1;
+
+      const prev = lastPosRef.current;
+      if (
+        !force &&
+        prev &&
+        Math.abs(prev.duration - el.duration) < 0.2 &&
+        prev.rate === rate &&
+        Math.abs(prev.position - clampedPos) < 0.5
+      ) {
+        return;
+      }
+      lastPosRef.current = { duration: el.duration, rate, position: clampedPos };
 
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
@@ -283,138 +366,63 @@ export function useBackgroundPlayback({
       }
 
       if (isNativeCapacitor()) {
-        const now = Date.now();
-        const isJump =
-          overridePosition !== undefined ||
-          Math.abs(clampedPos - lastNativePosSentRef.current.sec) >= 2;
-        if (isJump || now - lastNativePosSentRef.current.at >= 900) {
-          lastNativePosSentRef.current = { sec: clampedPos, at: now };
-          try {
-            void NativeMediaSession.setPositionState({
-              duration: el.duration,
-              playbackRate: rate,
-              position: clampedPos,
-            }).catch(() => {});
-          } catch {
-            // Ignore native bridge failures
-          }
+        try {
+          void NativeMediaSession.setPositionState({
+            duration: el.duration,
+            playbackRate: rate,
+            position: clampedPos,
+          }).catch(() => {});
+        } catch {
+          // Ignore native bridge failures
         }
       }
     },
     [videoRef]
   );
 
-  const syncMediaSession = useCallback(() => {
-    const hasWebMediaSession = typeof navigator !== 'undefined' && 'mediaSession' in navigator;
-    const isNative = isNativeCapacitor();
-
-    if (!activeVideo) {
-      if (hasWebMediaSession) {
-        try {
-          navigator.mediaSession.metadata = null;
-        } catch {
-          // Ignore
-        }
-      }
-      if (isNative) {
-        try {
-          void NativeMediaSession.setMetadata({
-            title: '',
-            artist: '',
-            album: '',
-            artwork: [],
-          }).catch(() => {});
-        } catch {
-          // Ignore
-        }
-      }
-      setPlaybackState('none');
-      return;
-    }
-
-    const validThumb =
-      activeVideo.thumbnailDataUrl &&
-      (activeVideo.thumbnailDataUrl.startsWith('data:image/') ||
-        activeVideo.thumbnailDataUrl.startsWith('http://') ||
-        activeVideo.thumbnailDataUrl.startsWith('https://'))
-        ? activeVideo.thumbnailDataUrl
-        : null;
-
-    // Pass video thumbnail alone when valid (Capacitor's Android plugin keeps the last artwork entry)
-    const artwork: MediaImage[] = validThumb
-      ? [{ src: validThumb, sizes: '480x270', type: 'image/jpeg' }]
-      : getFallbackArtwork();
-
-    const metadata = {
-      title: activeVideo.title || 'CineLock Video',
-      artist: activeVideo.folderName || 'CineLock',
-      album: 'CineLock Offline',
-      artwork,
-    };
-
-    if (hasWebMediaSession) {
-      try {
-        navigator.mediaSession.metadata = new MediaMetadata(metadata);
-      } catch {
-        // Older Android WebView fallback
-      }
-    }
-
-    if (isNative) {
-      try {
-        void NativeMediaSession.setMetadata(metadata).catch(() => {});
-      } catch {
-        // Ignore native bridge failures
-      }
-    }
-
+  // Register action handlers ONCE on mount using refs (zero repeated bridge calls)
+  useEffect(() => {
     const handlePlay = () => {
-      onExplicitPlay();
+      handlersRef.current.onExplicitPlay();
       setPlaybackState('playing');
-      syncPositionState();
+      syncPositionState(undefined, true);
     };
     const handlePause = () => {
-      onExplicitPause();
+      handlersRef.current.onExplicitPause();
       setPlaybackState('paused');
-      syncPositionState();
+      syncPositionState(undefined, true);
     };
     const handleStop = () => {
-      onExplicitPause();
+      handlersRef.current.onExplicitPause();
       setPlaybackState('paused');
-      syncPositionState();
+      syncPositionState(undefined, true);
     };
-    const handlePrev = () => {
-      onPreviousTrack();
-    };
-    const handleNext = () => {
-      onNextTrack();
-    };
+    const handlePrev = () => handlersRef.current.onPreviousTrack();
+    const handleNext = () => handlersRef.current.onNextTrack();
     const handleSeekTo = (seekTime?: number | null) => {
       if (seekTime == null || !Number.isFinite(seekTime)) return;
-      onSeek(seekTime);
-      syncPositionState(seekTime);
+      handlersRef.current.onSeek(seekTime);
+      syncPositionState(seekTime, true);
     };
     const handleSeekBackward = (seekOffset?: number) => {
-      const offset = seekOffset ?? 10;
-      const target = Math.max(0, (videoRef.current?.currentTime ?? 0) - offset);
-      onSeek(target);
-      syncPositionState(target);
+      const target = Math.max(0, (videoRef.current?.currentTime ?? 0) - (seekOffset ?? 10));
+      handlersRef.current.onSeek(target);
+      syncPositionState(target, true);
     };
     const handleSeekForward = (seekOffset?: number) => {
       const el = videoRef.current;
-      const offset = seekOffset ?? 10;
       const maxDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
-      const target = Math.min(maxDur, (el?.currentTime ?? 0) + offset);
-      onSeek(target);
-      syncPositionState(target);
+      const target = Math.min(maxDur, (el?.currentTime ?? 0) + (seekOffset ?? 10));
+      handlersRef.current.onSeek(target);
+      syncPositionState(target, true);
     };
 
-    if (hasWebMediaSession) {
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       const safeSetWeb = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
         try {
           navigator.mediaSession.setActionHandler(action, handler);
         } catch {
-          // Unsupported action on this WebView version
+          // Unsupported action
         }
       };
       safeSetWeb('play', handlePlay);
@@ -427,7 +435,7 @@ export function useBackgroundPlayback({
       safeSetWeb('seekforward', (details) => handleSeekForward(details.seekOffset));
     }
 
-    if (isNative) {
+    if (isNativeCapacitor()) {
       const safeSetNative = (
         action: NativeMediaSessionAction,
         handler: (details: { action: NativeMediaSessionAction; seekTime?: number | null }) => void
@@ -447,29 +455,72 @@ export function useBackgroundPlayback({
       safeSetNative('seekbackward', () => handleSeekBackward(10));
       safeSetNative('seekforward', () => handleSeekForward(10));
     }
+  }, [videoRef, setPlaybackState, syncPositionState]);
 
-    syncPositionState();
-    setPlaybackState(isPlaying || userWantsPlayRef.current ? 'playing' : 'paused');
-  }, [
-    activeVideo,
-    isPlaying,
-    userWantsPlayRef,
-    onExplicitPlay,
-    onExplicitPause,
-    onPreviousTrack,
-    onNextTrack,
-    onSeek,
-    videoRef,
-    setPlaybackState,
-    syncPositionState,
-  ]);
+  // Call setMetadata ONLY once per track change (with downscaled 128x128 JPEG artwork)
+  const syncMediaSession = useCallback(() => {
+    if (!activeVideo) {
+      if (lastMetadataKeyRef.current !== null) {
+        lastMetadataKeyRef.current = null;
+        lastPosRef.current = null;
+        pushMetadata({ title: '', artist: '', album: '', artwork: [] });
+      }
+      setPlaybackState('none');
+      return;
+    }
 
-  // Keep Media Session metadata & action handlers synced on track or play state changes
+    const trackKey = `${activeVideo.id}|${activeVideo.title}|${activeVideo.folderName}`;
+    if (lastMetadataKeyRef.current === trackKey) {
+      return;
+    }
+    lastMetadataKeyRef.current = trackKey;
+    lastPosRef.current = null;
+
+    const baseTitle = activeVideo.title || 'CineLock Video';
+    const baseArtist = activeVideo.folderName || 'CineLock';
+    const baseAlbum = 'CineLock Offline';
+
+    const cachedThumb = downscaledThumbCache.get(activeVideo.id);
+    const fallbackJpeg = getFallbackArtworkDataUri();
+    const initialSrc = cachedThumb || fallbackJpeg;
+
+    pushMetadata({
+      title: baseTitle,
+      artist: baseArtist,
+      album: baseAlbum,
+      artwork: initialSrc
+        ? [{ src: initialSrc, sizes: `${ARTWORK_SIZE}x${ARTWORK_SIZE}`, type: 'image/jpeg' }]
+        : [],
+    });
+
+    // Downscale video frame thumbnail once asynchronously if not already cached
+    const rawThumb = activeVideo.thumbnailDataUrl;
+    if (
+      !cachedThumb &&
+      rawThumb &&
+      (rawThumb.startsWith('data:image/') ||
+        rawThumb.startsWith('http://') ||
+        rawThumb.startsWith('https://'))
+    ) {
+      const targetId = activeVideo.id;
+      void downscaleTo128Jpeg(rawThumb, targetId).then((smallJpeg) => {
+        if (!smallJpeg || activeVideoIdRef.current !== targetId) return;
+        pushMetadata({
+          title: baseTitle,
+          artist: baseArtist,
+          album: baseAlbum,
+          artwork: [{ src: smallJpeg, sizes: `${ARTWORK_SIZE}x${ARTWORK_SIZE}`, type: 'image/jpeg' }],
+        });
+      });
+    }
+  }, [activeVideo, setPlaybackState]);
+
+  // Trigger metadata sync when active track changes
   useEffect(() => {
     syncMediaSession();
   }, [syncMediaSession]);
 
-  // Manage Wake Lock and silent Web Audio keep-alive while actively playing
+  // Keep Wake Lock & silent keep-alive aligned with active playback
   useEffect(() => {
     if (isPlaying) {
       void acquireWakeLock();
@@ -481,26 +532,21 @@ export function useBackgroundPlayback({
   }, [isPlaying, userWantsPlayRef, acquireWakeLock, releaseWakeLock, startSilentKeepAlive, stopSilentKeepAlive]);
 
   // Background resume guard: NEVER pause or mute on visibilitychange/pagehide/blur.
-  // If Android WebView pauses the <video> automatically while hidden, try to resume.
   useEffect(() => {
     const attemptResumeIfWanted = () => {
       const el = videoRef.current;
       if (!el || !userWantsPlayRef.current) return;
       if (el.paused && !el.ended) {
-        void el.play().catch(() => {
-          // Will retry if WebView grants focus back
-        });
+        void el.play().catch(() => {});
       }
       setPlaybackState('playing');
-      syncPositionState();
     };
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
+      if (document.hidden) {
         if (userWantsPlayRef.current) {
           startSilentKeepAlive();
           setPlaybackState('playing');
-          syncPositionState();
           window.setTimeout(attemptResumeIfWanted, 120);
         }
       } else if (userWantsPlayRef.current) {
@@ -513,7 +559,6 @@ export function useBackgroundPlayback({
       if (userWantsPlayRef.current) {
         startSilentKeepAlive();
         setPlaybackState('playing');
-        syncPositionState();
       }
     };
 
@@ -524,9 +569,8 @@ export function useBackgroundPlayback({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [videoRef, userWantsPlayRef, acquireWakeLock, startSilentKeepAlive, setPlaybackState, syncPositionState]);
+  }, [videoRef, userWantsPlayRef, acquireWakeLock, startSilentKeepAlive, setPlaybackState]);
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
       void releaseWakeLock();

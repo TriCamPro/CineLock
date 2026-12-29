@@ -84,6 +84,9 @@ export default function App() {
 
   const [lockScreenOpen, setLockScreenOpen] = useState(false);
   const [blackoutOpen, setBlackoutOpen] = useState(false);
+  const [isDocHidden, setIsDocHidden] = useState(
+    typeof document !== 'undefined' ? document.hidden : false
+  );
   const [manageOpen, setManageOpen] = useState(false);
   const [actionSheetVideo, setActionSheetVideo] = useState<VideoRecord | null>(null);
   const [sleepTimerOpen, setSleepTimerOpen] = useState(false);
@@ -344,6 +347,19 @@ export default function App() {
     };
   }, [activeVideoId, update]);
 
+  // Track background visibility so video rendering & UI timers pause while backgrounded
+  useEffect(() => {
+    const handleVisibility = () => {
+      const hidden = Boolean(document.hidden);
+      setIsDocHidden(hidden);
+      if (!hidden && videoElRef.current) {
+        setCurrentTime(videoElRef.current.currentTime || 0);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
   // Keep single <video> element visually docked inside active slot without remounting
   useEffect(() => {
     const computeSlot = () => {
@@ -353,7 +369,7 @@ export default function App() {
         ? playerSlotRef.current
         : null;
 
-      if (!targetEl || !activeVideo || settings.audioOnlyMode || blackoutOpen) {
+      if (!targetEl || !activeVideo || settings.audioOnlyMode || blackoutOpen || isDocHidden) {
         setSlotStyle({
           position: 'fixed',
           top: -400,
@@ -407,7 +423,7 @@ export default function App() {
       window.removeEventListener('resize', computeSlot);
       window.removeEventListener('scroll', computeSlot, true);
     };
-  }, [view, lockScreenOpen, blackoutOpen, activeVideo, settings.audioOnlyMode]);
+  }, [view, lockScreenOpen, blackoutOpen, isDocHidden, activeVideo, settings.audioOnlyMode]);
 
   // Playback handlers
   const handleSelectVideo = useCallback(
@@ -540,21 +556,37 @@ export default function App() {
     if (!sleepEndTimestamp || sleepTimerMode === 'off' || sleepTimerMode === 'end_of_video') {
       return;
     }
+    const expire = () => {
+      setSleepTimerMode('off');
+      setSleepEndTimestamp(null);
+      setSleepRemainingSec(null);
+      handleExplicitPause();
+      showToast('Sleep timer ended — playback paused.');
+    };
+
+    const remainingMs = sleepEndTimestamp - Date.now();
+    if (remainingMs <= 0) {
+      expire();
+      return;
+    }
+
+    // While backgrounded, use a single timeout instead of ticking UI state every second
+    if (isDocHidden) {
+      const timeoutId = window.setTimeout(expire, remainingMs);
+      return () => window.clearTimeout(timeoutId);
+    }
+
     const tick = () => {
       const remaining = Math.max(0, Math.ceil((sleepEndTimestamp - Date.now()) / 1000));
       setSleepRemainingSec(remaining);
       if (remaining <= 0) {
-        setSleepTimerMode('off');
-        setSleepEndTimestamp(null);
-        setSleepRemainingSec(null);
-        handleExplicitPause();
-        showToast('Sleep timer ended — playback paused.');
+        expire();
       }
     };
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [sleepEndTimestamp, sleepTimerMode, handleExplicitPause, showToast]);
+  }, [sleepEndTimestamp, sleepTimerMode, isDocHidden, handleExplicitPause, showToast]);
 
   const handleSkip = useCallback(
     (direction: -1 | 1) => {
@@ -1028,14 +1060,20 @@ export default function App() {
           syncPositionState();
         }}
         onTimeUpdate={(e) => {
-          const el = e.currentTarget;
-          setCurrentTime(el.currentTime);
-          syncPositionState(el.currentTime);
+          // Never push continuous MediaSession position updates on timeupdate (Android interpolates natively).
+          // Also skip React UI progress re-renders while the app is backgrounded.
+          if (document.hidden) return;
+          setCurrentTime(e.currentTarget.currentTime);
         }}
         onSeeked={(e) => {
           const el = e.currentTarget;
-          setCurrentTime(el.currentTime);
-          syncPositionState(el.currentTime);
+          if (!document.hidden) {
+            setCurrentTime(el.currentTime);
+          }
+          syncPositionState(el.currentTime, true);
+        }}
+        onRateChange={() => {
+          syncPositionState(undefined, true);
         }}
         onLoadedMetadata={(e) => {
           const dur = e.currentTarget.duration;
@@ -1043,7 +1081,7 @@ export default function App() {
             setDuration(dur);
           }
           syncMediaSession();
-          syncPositionState();
+          syncPositionState(undefined, true);
         }}
         onEnded={handleEnded}
         style={slotStyle}
