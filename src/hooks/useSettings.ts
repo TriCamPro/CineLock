@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { DEFAULT_SETTINGS, type AppSettings, type FolderEntry, type RepeatMode } from '../types';
+import {
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type FolderEntry,
+  type Playlist,
+  type RepeatMode,
+} from '../types';
 import { normalizeFolderPath } from '../utils/format';
 
 const SETTINGS_KEY = 'cinelock_settings_v1';
@@ -9,13 +15,19 @@ function readSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const themeMode =
+      parsed.themeMode === 'system' || parsed.themeMode === 'dark' || parsed.themeMode === 'light'
+        ? parsed.themeMode
+        : 'system';
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      themeMode,
       includedFolders: Array.isArray(parsed.includedFolders) ? parsed.includedFolders : [],
       includedVideoIds: Array.isArray(parsed.includedVideoIds) ? parsed.includedVideoIds : [],
       excludedFolders: Array.isArray(parsed.excludedFolders) ? parsed.excludedFolders : [],
       excludedVideoIds: Array.isArray(parsed.excludedVideoIds) ? parsed.excludedVideoIds : [],
+      playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -120,6 +132,108 @@ export function useSettings() {
     }));
   }, []);
 
+  const removeVideoFromAllReferences = useCallback((id: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      includedVideoIds: prev.includedVideoIds.filter((v) => v !== id),
+      excludedVideoIds: prev.excludedVideoIds.filter((v) => v !== id),
+      lastPlayedVideoId: prev.lastPlayedVideoId === id ? null : prev.lastPlayedVideoId,
+      playlists: prev.playlists.map((pl) => ({
+        ...pl,
+        videoIds: pl.videoIds.filter((v) => v !== id),
+        updatedAt: Date.now(),
+      })),
+    }));
+  }, []);
+
+  const createPlaylist = useCallback((name: string, initialVideoIds: string[] = []): Playlist | null => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    const now = Date.now();
+    const playlist: Playlist = {
+      id: `pl_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      name: trimmed,
+      videoIds: Array.from(new Set(initialVideoIds)),
+      createdAt: now,
+      updatedAt: now,
+    };
+    setSettings((prev) => ({
+      ...prev,
+      playlists: [...prev.playlists, playlist],
+    }));
+    return playlist;
+  }, []);
+
+  const renamePlaylist = useCallback((id: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setSettings((prev) => ({
+      ...prev,
+      playlists: prev.playlists.map((pl) =>
+        pl.id === id ? { ...pl, name: trimmed, updatedAt: Date.now() } : pl
+      ),
+    }));
+  }, []);
+
+  const deletePlaylist = useCallback((id: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      playlists: prev.playlists.filter((pl) => pl.id !== id),
+      activePlaylistId: prev.activePlaylistId === id ? null : prev.activePlaylistId,
+    }));
+  }, []);
+
+  const addVideoToPlaylist = useCallback((playlistId: string, videoId: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      playlists: prev.playlists.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        if (pl.videoIds.includes(videoId)) return pl;
+        return {
+          ...pl,
+          videoIds: [...pl.videoIds, videoId],
+          updatedAt: Date.now(),
+        };
+      }),
+    }));
+  }, []);
+
+  const removeVideoFromPlaylist = useCallback((playlistId: string, videoId: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      playlists: prev.playlists.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        return {
+          ...pl,
+          videoIds: pl.videoIds.filter((v) => v !== videoId),
+          updatedAt: Date.now(),
+        };
+      }),
+    }));
+  }, []);
+
+  const reorderPlaylistVideos = useCallback((playlistId: string, fromIndex: number, toIndex: number) => {
+    setSettings((prev) => ({
+      ...prev,
+      playlists: prev.playlists.map((pl) => {
+        if (pl.id !== playlistId) return pl;
+        if (
+          fromIndex < 0 ||
+          toIndex < 0 ||
+          fromIndex >= pl.videoIds.length ||
+          toIndex >= pl.videoIds.length ||
+          fromIndex === toIndex
+        ) {
+          return pl;
+        }
+        const nextIds = [...pl.videoIds];
+        const [moved] = nextIds.splice(fromIndex, 1);
+        nextIds.splice(toIndex, 0, moved);
+        return { ...pl, videoIds: nextIds, updatedAt: Date.now() };
+      }),
+    }));
+  }, []);
+
   const cycleRepeatMode = useCallback(() => {
     setSettings((prev) => {
       const next: RepeatMode =
@@ -130,6 +244,10 @@ export function useSettings() {
           : 'off';
       return { ...prev, repeatMode: next };
     });
+  }, []);
+
+  const toggleShuffle = useCallback(() => {
+    setSettings((prev) => ({ ...prev, shuffleEnabled: !prev.shuffleEnabled }));
   }, []);
 
   return {
@@ -143,6 +261,14 @@ export function useSettings() {
     removeExcludedFolder,
     excludeVideoId,
     unexcludeVideoId,
+    removeVideoFromAllReferences,
+    createPlaylist,
+    renamePlaylist,
+    deletePlaylist,
+    addVideoToPlaylist,
+    removeVideoFromPlaylist,
+    reorderPlaylistVideos,
     cycleRepeatMode,
+    toggleShuffle,
   };
 }

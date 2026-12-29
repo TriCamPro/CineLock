@@ -167,6 +167,25 @@ export async function deleteVideoById(id: string): Promise<void> {
   });
 }
 
+export async function renameVideoRecord(id: string, newTitle: string): Promise<void> {
+  const trimmed = newTitle.trim();
+  if (!trimmed) return;
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_VIDEOS, 'readwrite');
+    const store = tx.objectStore(STORE_VIDEOS);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const record = getReq.result as VideoRecord | undefined;
+      if (record) {
+        store.put({ ...record, title: trimmed });
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 export async function saveDirectoryHandle(
   entry: StoredHandleEntry
 ): Promise<void> {

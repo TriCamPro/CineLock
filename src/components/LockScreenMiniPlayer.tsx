@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react';
 import {
   Lock,
+  Moon,
   Pause,
   PictureInPicture2,
   Play,
   Repeat,
   Repeat1,
+  RotateCcw,
+  RotateCw,
+  Shuffle,
   SkipBack,
   SkipForward,
   Unlock,
 } from 'lucide-react';
-import type { RepeatMode, VideoRecord } from '../types';
+import type { RepeatMode, SleepTimerMode, VideoRecord } from '../types';
 import { Skimmer } from './Skimmer';
 
 interface LockScreenMiniPlayerProps {
@@ -19,16 +23,31 @@ interface LockScreenMiniPlayerProps {
   currentTime: number;
   duration: number;
   repeatMode: RepeatMode;
+  shuffleEnabled: boolean;
+  sleepTimerMode: SleepTimerMode;
+  sleepRemainingSec: number | null;
   audioOnlyMode: boolean;
   canPiP: boolean;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
+  onSeekRelative: (deltaSec: number) => void;
   onCycleRepeat: () => void;
+  onToggleShuffle: () => void;
+  onOpenSleepTimer: () => void;
   onSeek: (timeSec: number) => void;
   onRequestPiP: () => void;
   onUnlock: () => void;
   videoSlotRef: React.RefObject<HTMLDivElement | null>;
+}
+
+function formatTimerShort(mode: SleepTimerMode, remainingSec: number | null): string {
+  if (mode === 'off') return 'Timer';
+  if (mode === 'end_of_video') return 'End';
+  if (remainingSec === null) return `${mode}m`;
+  const m = Math.floor(remainingSec / 60);
+  const s = remainingSec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export function LockScreenMiniPlayer({
@@ -37,12 +56,18 @@ export function LockScreenMiniPlayer({
   currentTime,
   duration,
   repeatMode,
+  shuffleEnabled,
+  sleepTimerMode,
+  sleepRemainingSec,
   audioOnlyMode,
   canPiP,
   onTogglePlay,
   onPrev,
   onNext,
+  onSeekRelative,
   onCycleRepeat,
+  onToggleShuffle,
+  onOpenSleepTimer,
   onSeek,
   onRequestPiP,
   onUnlock,
@@ -75,7 +100,7 @@ export function LockScreenMiniPlayer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black px-5 py-8 pt-safe pb-safe"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black px-5 py-7 pt-safe pb-safe"
       role="dialog"
       aria-modal="true"
       aria-label="Lock Screen Mini Player"
@@ -86,7 +111,7 @@ export function LockScreenMiniPlayer({
           <Lock className="h-3.5 w-3.5 text-[#22D3EE]" />
           <span>CineLock Mini Display</span>
         </div>
-        <div className="mt-3 font-display text-6xl font-medium tracking-tight text-[#F2F4F8] tabular-nums">
+        <div className="mt-2.5 font-display text-6xl font-medium tracking-tight text-[#F2F4F8] tabular-nums">
           {timeStr}
         </div>
         <div className="mt-1 text-sm text-[#94A0B4]">{dateStr}</div>
@@ -108,7 +133,7 @@ export function LockScreenMiniPlayer({
           )}
         </div>
 
-        <div className="mt-3.5 flex items-center justify-between gap-3">
+        <div className="mt-3 flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="truncate font-display text-base font-semibold text-[#F2F4F8]">
               {video ? video.title : 'Ready to play'}
@@ -129,7 +154,7 @@ export function LockScreenMiniPlayer({
           )}
         </div>
 
-        <div className="mt-3">
+        <div className="mt-2.5">
           <Skimmer
             currentTime={currentTime}
             duration={duration}
@@ -139,33 +164,27 @@ export function LockScreenMiniPlayer({
           />
         </div>
 
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={onCycleRepeat}
-            aria-label={repeatLabel}
-            title={repeatLabel}
-            className={`flex min-h-[48px] min-w-[48px] items-center justify-center rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-[#22D3EE] ${
-              repeatMode === 'off'
-                ? 'text-[#94A0B4] hover:bg-[#151821] hover:text-[#F2F4F8]'
-                : 'text-[#22D3EE] hover:bg-[#151821]'
-            }`}
-          >
-            {repeatMode === 'one' ? (
-              <Repeat1 className="h-5 w-5" />
-            ) : (
-              <Repeat className="h-5 w-5" />
-            )}
-          </button>
-
+        {/* Main transport: Prev, -10s, Play/Pause, +10s, Next */}
+        <div className="mt-2 flex items-center justify-between gap-1">
           <button
             type="button"
             onClick={onPrev}
             disabled={!video}
             aria-label="Previous video"
-            className="flex min-h-[48px] min-w-[48px] items-center justify-center rounded-xl text-[#F2F4F8] transition-colors hover:bg-[#151821] disabled:opacity-35"
+            className="flex min-h-[48px] min-w-[44px] items-center justify-center rounded-xl text-[#F2F4F8] transition-colors hover:bg-[#151821] disabled:opacity-35"
           >
-            <SkipBack className="h-6 w-6" />
+            <SkipBack className="h-5 w-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSeekRelative(-10)}
+            disabled={!video}
+            aria-label="Back 10 seconds"
+            className="flex min-h-[48px] min-w-[44px] flex-col items-center justify-center rounded-xl text-[#94A0B4] transition-colors hover:bg-[#151821] hover:text-[#F2F4F8] disabled:opacity-35"
+          >
+            <RotateCcw className="h-4 w-4" />
+            <span className="font-mono text-[9px] tabular-nums">-10s</span>
           </button>
 
           <button
@@ -184,17 +203,68 @@ export function LockScreenMiniPlayer({
 
           <button
             type="button"
+            onClick={() => onSeekRelative(10)}
+            disabled={!video}
+            aria-label="Forward 10 seconds"
+            className="flex min-h-[48px] min-w-[44px] flex-col items-center justify-center rounded-xl text-[#94A0B4] transition-colors hover:bg-[#151821] hover:text-[#F2F4F8] disabled:opacity-35"
+          >
+            <RotateCw className="h-4 w-4" />
+            <span className="font-mono text-[9px] tabular-nums">+10s</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onNext}
             disabled={!video}
             aria-label="Next video"
-            className="flex min-h-[48px] min-w-[48px] items-center justify-center rounded-xl text-[#F2F4F8] transition-colors hover:bg-[#151821] disabled:opacity-35"
+            className="flex min-h-[48px] min-w-[44px] items-center justify-center rounded-xl text-[#F2F4F8] transition-colors hover:bg-[#151821] disabled:opacity-35"
           >
-            <SkipForward className="h-6 w-6" />
+            <SkipForward className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Shuffle, Repeat, Sleep Timer row */}
+        <div className="mt-2 flex items-center justify-between border-t border-[#222734] pt-2">
+          <button
+            type="button"
+            onClick={onToggleShuffle}
+            aria-pressed={shuffleEnabled}
+            aria-label={shuffleEnabled ? 'Shuffle on' : 'Shuffle off'}
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium ${
+              shuffleEnabled ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
+            }`}
+          >
+            <Shuffle className="h-4 w-4" />
+            Shuffle
           </button>
 
-          <div className="min-w-[48px] text-center font-mono text-[11px] text-[#94A0B4]">
-            {repeatMode === 'one' ? '1x' : repeatMode === 'all' ? 'All' : 'Off'}
-          </div>
+          <button
+            type="button"
+            onClick={onCycleRepeat}
+            aria-label={repeatLabel}
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium ${
+              repeatMode !== 'off' ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
+            }`}
+          >
+            {repeatMode === 'one' ? (
+              <Repeat1 className="h-4 w-4" />
+            ) : (
+              <Repeat className="h-4 w-4" />
+            )}
+            {repeatMode === 'one' ? 'One' : repeatMode === 'all' ? 'All' : 'Repeat'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSleepTimer}
+            aria-label="Sleep timer"
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium tabular-nums ${
+              sleepTimerMode !== 'off' ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
+            }`}
+          >
+            <Moon className="h-4 w-4" />
+            {formatTimerShort(sleepTimerMode, sleepRemainingSec)}
+          </button>
         </div>
       </div>
 

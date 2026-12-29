@@ -24,9 +24,9 @@ export function Skimmer({
   return (
     <div className="w-full select-none">
       <div className="relative flex items-center">
-        <div className="pointer-events-none absolute inset-x-0 h-1 overflow-hidden rounded-full bg-white/15">
+        <div className="pointer-events-none absolute inset-x-0 h-1 overflow-hidden rounded-full bg-slate-200 dark:bg-white/15">
           <div
-            className="h-full bg-[#22D3EE]"
+            className="h-full bg-[#0891B2] dark:bg-[#22D3EE]"
             style={{ width: `${progressPct}%` }}
           />
         </div>
@@ -64,11 +64,11 @@ export function Skimmer({
         />
       </div>
       <div
-        className={`flex items-center justify-between font-mono tabular-nums text-[#94A0B4] ${
+        className={`flex items-center justify-between font-mono tabular-nums text-slate-500 dark:text-[#94A0B4] ${
           compact ? 'text-[11px] -mt-1' : 'text-xs'
         }`}
       >
-        <span className="text-[#F2F4F8]">{formatDuration(shownTime)}</span>
+        <span className="text-slate-900 dark:text-[#F2F4F8]">{formatDuration(shownTime)}</span>
         <span>{formatDuration(safeDuration)}</span>
       </div>
     </div>

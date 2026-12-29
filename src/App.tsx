@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Library,
+  ListMusic,
   Lock,
   Pause,
   Play,
@@ -15,12 +16,18 @@ import {
   SkipForward,
   TvMinimalPlay,
 } from 'lucide-react';
+import { BlackoutOverlay } from './components/BlackoutOverlay';
+import { BrandMark } from './components/BrandMark';
 import { LibraryView } from './components/LibraryView';
 import { LockScreenMiniPlayer } from './components/LockScreenMiniPlayer';
 import { ManageLibraryModal } from './components/ManageLibraryModal';
 import { OnboardingScreen } from './components/OnboardingScreen';
+import { PlaylistsView } from './components/PlaylistsView';
 import { PlayerView } from './components/PlayerView';
 import { SettingsView } from './components/SettingsView';
+import { SleepTimerModal } from './components/SleepTimerMenu';
+import { VideoActionSheet } from './components/VideoActionSheet';
+import { useBackgroundPlayback } from './hooks/useBackgroundPlayback';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { useSettings } from './hooks/useSettings';
 import {
@@ -31,9 +38,10 @@ import {
   getAllVideoRecords,
   getVideoBlob,
   ingestFiles,
+  renameVideoRecord,
   saveDirectoryHandle,
 } from './storage/videoStore';
-import type { AppView, VideoRecord } from './types';
+import type { AppView, SleepTimerMode, VideoRecord } from './types';
 import { isFolderExcluded, isVideoFile, normalizeFolderPath } from './utils/format';
 
 interface DirectoryPickerWindow extends Window {
@@ -51,7 +59,15 @@ export default function App() {
     removeExcludedFolder,
     excludeVideoId,
     unexcludeVideoId,
+    removeVideoFromAllReferences,
+    createPlaylist,
+    renamePlaylist,
+    deletePlaylist,
+    addVideoToPlaylist,
+    removeVideoFromPlaylist,
+    reorderPlaylistVideos,
     cycleRepeatMode,
+    toggleShuffle,
   } = useSettings();
 
   const isOnline = useOnlineStatus();
@@ -67,12 +83,21 @@ export default function App() {
   const [duration, setDuration] = useState(0);
 
   const [lockScreenOpen, setLockScreenOpen] = useState(false);
+  const [blackoutOpen, setBlackoutOpen] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
+  const [actionSheetVideo, setActionSheetVideo] = useState<VideoRecord | null>(null);
+  const [sleepTimerOpen, setSleepTimerOpen] = useState(false);
+  const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
+  const [sleepEndTimestamp, setSleepEndTimestamp] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [shuffleOrderIds, setShuffleOrderIds] = useState<string[]>([]);
+
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const userWantsPlayRef = useRef(false);
   const playerSlotRef = useRef<HTMLDivElement | null>(null);
   const lockSlotRef = useRef<HTMLDivElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -101,6 +126,44 @@ export default function App() {
     const t = window.setTimeout(() => setToastMessage(null), 3200);
     return () => window.clearTimeout(t);
   }, [toastMessage]);
+
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return true;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      setSystemPrefersDark(event.matches);
+    };
+    setSystemPrefersDark(mql.matches);
+    if (mql.addEventListener) {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    mql.addListener(handleChange);
+    return () => mql.removeListener(handleChange);
+  }, []);
+
+  const isDarkTheme =
+    settings.themeMode === 'system'
+      ? systemPrefersDark
+      : settings.themeMode === 'dark';
+
+  // Sync AMOLED Dark Mode vs Light Mode on <html> and browser theme-color
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', isDarkTheme);
+    root.classList.toggle('light', !isDarkTheme);
+    const bg = isDarkTheme ? '#000000' : '#F4F6FA';
+    root.style.backgroundColor = bg;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', bg);
+    }
+  }, [isDarkTheme]);
 
   const reloadVideosFromDB = useCallback(async () => {
     const records = await getAllVideoRecords();
@@ -168,6 +231,63 @@ export default function App() {
     });
   }, [allVideos, settings.excludedVideoIds, settings.excludedFolders]);
 
+  const activePlaylist = useMemo(
+    () => settings.playlists.find((p) => p.id === settings.activePlaylistId) ?? null,
+    [settings.playlists, settings.activePlaylistId]
+  );
+
+  // Active playback queue: current playlist if playing from one, otherwise all visible videos
+  const baseQueue = useMemo(() => {
+    if (activePlaylist) {
+      const byId = new Map(allVideos.map((v) => [v.id, v]));
+      const plVideos = activePlaylist.videoIds
+        .map((id) => byId.get(id))
+        .filter((v): v is VideoRecord => Boolean(v));
+      if (plVideos.length > 0) return plVideos;
+    }
+    return visibleVideos;
+  }, [activePlaylist, allVideos, visibleVideos]);
+
+  // Build deterministic shuffled queue order when Shuffle is enabled
+  const buildShuffledIds = useCallback((items: VideoRecord[], currentId: string | null) => {
+    const rest = items.map((v) => v.id).filter((id) => id !== currentId);
+    for (let i = rest.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [rest[i], rest[j]] = [rest[j], rest[i]];
+    }
+    return currentId && items.some((v) => v.id === currentId) ? [currentId, ...rest] : rest;
+  }, []);
+
+  useEffect(() => {
+    if (!settings.shuffleEnabled) {
+      setShuffleOrderIds([]);
+      return;
+    }
+    setShuffleOrderIds((prev) => {
+      const validIds = new Set(baseQueue.map((v) => v.id));
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length === baseQueue.length && kept.length > 0) {
+        return kept;
+      }
+      return buildShuffledIds(baseQueue, activeVideoId);
+    });
+  }, [settings.shuffleEnabled, baseQueue, activeVideoId, buildShuffledIds]);
+
+  const activeQueue = useMemo(() => {
+    if (!settings.shuffleEnabled || shuffleOrderIds.length === 0) return baseQueue;
+    const byId = new Map(baseQueue.map((v) => [v.id, v]));
+    const ordered = shuffleOrderIds
+      .map((id) => byId.get(id))
+      .filter((v): v is VideoRecord => Boolean(v));
+    return ordered.length > 0 ? ordered : baseQueue;
+  }, [settings.shuffleEnabled, shuffleOrderIds, baseQueue]);
+
+  const activeQueueLabel = activePlaylist
+    ? activePlaylist.name
+    : settings.shuffleEnabled
+    ? 'Up next (Shuffled)'
+    : 'Up next';
+
   const activeVideo = useMemo(
     () =>
       visibleVideos.find((v) => v.id === activeVideoId) ??
@@ -217,7 +337,7 @@ export default function App() {
         ? playerSlotRef.current
         : null;
 
-      if (!targetEl || !activeVideo || settings.audioOnlyMode) {
+      if (!targetEl || !activeVideo || settings.audioOnlyMode || blackoutOpen) {
         setSlotStyle({
           position: 'fixed',
           top: -400,
@@ -271,27 +391,75 @@ export default function App() {
       window.removeEventListener('resize', computeSlot);
       window.removeEventListener('scroll', computeSlot, true);
     };
-  }, [view, lockScreenOpen, activeVideo, settings.audioOnlyMode]);
+  }, [view, lockScreenOpen, blackoutOpen, activeVideo, settings.audioOnlyMode]);
 
   // Playback handlers
-  const handleSelectVideo = useCallback((video: VideoRecord) => {
-    setActiveVideoId(video.id);
-    setView('player');
-    setCurrentTime(0);
-    setDuration(video.durationSec || 0);
+  const handleSelectVideo = useCallback(
+    (video: VideoRecord, fromPlaylistId?: string | null) => {
+      userWantsPlayRef.current = true;
+      if (fromPlaylistId !== undefined) {
+        update({ activePlaylistId: fromPlaylistId });
+      }
+      setActiveVideoId(video.id);
+      setView('player');
+      setCurrentTime(0);
+      setDuration(video.durationSec || 0);
+    },
+    [update]
+  );
+
+  const handleSelectFromLibrary = useCallback(
+    (video: VideoRecord) => {
+      handleSelectVideo(video, null);
+    },
+    [handleSelectVideo]
+  );
+
+  const handlePlayFromPlaylist = useCallback(
+    (playlistId: string, video: VideoRecord, forceShuffle = false) => {
+      if (forceShuffle) {
+        update({ shuffleEnabled: true, activePlaylistId: playlistId });
+        const pl = settings.playlists.find((p) => p.id === playlistId);
+        if (pl) {
+          const byId = new Map(allVideos.map((v) => [v.id, v]));
+          const items = pl.videoIds
+            .map((id) => byId.get(id))
+            .filter((v): v is VideoRecord => Boolean(v));
+          setShuffleOrderIds(buildShuffledIds(items, video.id));
+        }
+      }
+      handleSelectVideo(video, playlistId);
+    },
+    [update, settings.playlists, allVideos, buildShuffledIds, handleSelectVideo]
+  );
+
+  const handleExplicitPlay = useCallback(() => {
+    const el = videoElRef.current;
+    if (!el || !activeObjectUrl) return;
+    userWantsPlayRef.current = true;
+    void el.play().catch(() => {
+      showToast('Tap play again to start audio/video playback.');
+    });
+  }, [activeObjectUrl, showToast]);
+
+  const handleExplicitPause = useCallback(() => {
+    userWantsPlayRef.current = false;
+    videoElRef.current?.pause();
+    setIsPlaying(false);
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
+    }
   }, []);
 
   const handleTogglePlay = useCallback(() => {
     const el = videoElRef.current;
     if (!el || !activeObjectUrl) return;
     if (el.paused) {
-      void el.play().catch(() => {
-        showToast('Tap play again to start audio/video playback.');
-      });
+      handleExplicitPlay();
     } else {
-      el.pause();
+      handleExplicitPause();
     }
-  }, [activeObjectUrl, showToast]);
+  }, [activeObjectUrl, handleExplicitPlay, handleExplicitPause]);
 
   const handleSeek = useCallback((timeSec: number) => {
     const el = videoElRef.current;
@@ -299,41 +467,164 @@ export default function App() {
     const target = Math.max(0, Math.min(timeSec, Number.isFinite(el.duration) ? el.duration : timeSec));
     el.currentTime = target;
     setCurrentTime(target);
+    if (
+      typeof navigator !== 'undefined' &&
+      'mediaSession' in navigator &&
+      Number.isFinite(el.duration) &&
+      el.duration > 0
+    ) {
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: el.duration,
+          playbackRate: el.playbackRate || 1,
+          position: Math.min(target, el.duration),
+        });
+      } catch {
+        // Ignore position state errors
+      }
+    }
   }, []);
+
+  const handleSeekRelative = useCallback(
+    (deltaSec: number) => {
+      const el = videoElRef.current;
+      if (!el) return;
+      handleSeek((el.currentTime || 0) + deltaSec);
+    },
+    [handleSeek]
+  );
+
+  // Sleep Timer countdown handler
+  const handleSelectSleepTimer = useCallback(
+    (mode: SleepTimerMode) => {
+      setSleepTimerMode(mode);
+      if (mode === 'off') {
+        setSleepEndTimestamp(null);
+        setSleepRemainingSec(null);
+        showToast('Sleep timer turned off.');
+      } else if (mode === 'end_of_video') {
+        setSleepEndTimestamp(null);
+        setSleepRemainingSec(null);
+        showToast('Playback will pause when this video finishes.');
+      } else {
+        const mins = Number(mode);
+        setSleepEndTimestamp(Date.now() + mins * 60 * 1000);
+        setSleepRemainingSec(mins * 60);
+        showToast(`Sleep timer set for ${mins} minutes.`);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    if (!sleepEndTimestamp || sleepTimerMode === 'off' || sleepTimerMode === 'end_of_video') {
+      return;
+    }
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((sleepEndTimestamp - Date.now()) / 1000));
+      setSleepRemainingSec(remaining);
+      if (remaining <= 0) {
+        setSleepTimerMode('off');
+        setSleepEndTimestamp(null);
+        setSleepRemainingSec(null);
+        handleExplicitPause();
+        showToast('Sleep timer ended — playback paused.');
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [sleepEndTimestamp, sleepTimerMode, handleExplicitPause, showToast]);
 
   const handleSkip = useCallback(
     (direction: -1 | 1) => {
-      if (visibleVideos.length === 0) return;
-      const idx = visibleVideos.findIndex((v) => v.id === activeVideoId);
+      if (activeQueue.length === 0) return;
+      userWantsPlayRef.current = true;
+      const idx = activeQueue.findIndex((v) => v.id === activeVideoId);
       if (idx === -1) {
-        setActiveVideoId(visibleVideos[0].id);
+        setActiveVideoId(activeQueue[0].id);
         return;
       }
-      const nextIdx = (idx + direction + visibleVideos.length) % visibleVideos.length;
-      setActiveVideoId(visibleVideos[nextIdx].id);
+      const nextIdx = (idx + direction + activeQueue.length) % activeQueue.length;
+      setActiveVideoId(activeQueue[nextIdx].id);
     },
-    [visibleVideos, activeVideoId]
+    [activeQueue, activeVideoId]
   );
 
   const handleEnded = useCallback(() => {
+    // Sleep timer: pause cleanly at end of current video
+    if (sleepTimerMode === 'end_of_video') {
+      setSleepTimerMode('off');
+      setSleepEndTimestamp(null);
+      setSleepRemainingSec(null);
+      handleExplicitPause();
+      showToast('Sleep timer ended — playback paused.');
+      return;
+    }
+
     const el = videoElRef.current;
     if (settings.repeatMode === 'one' && el) {
+      userWantsPlayRef.current = true;
       el.currentTime = 0;
       void el.play().catch(() => {});
       return;
     }
-    if (visibleVideos.length === 0) return;
-    const idx = visibleVideos.findIndex((v) => v.id === activeVideoId);
-    if (idx === -1) return;
+    if (activeQueue.length === 0) {
+      userWantsPlayRef.current = false;
+      setIsPlaying(false);
+      return;
+    }
+    const idx = activeQueue.findIndex((v) => v.id === activeVideoId);
+    if (idx === -1) {
+      userWantsPlayRef.current = false;
+      setIsPlaying(false);
+      return;
+    }
 
-    if (idx < visibleVideos.length - 1) {
-      setActiveVideoId(visibleVideos[idx + 1].id);
+    if (idx < activeQueue.length - 1) {
+      userWantsPlayRef.current = true;
+      setActiveVideoId(activeQueue[idx + 1].id);
     } else if (settings.repeatMode === 'all') {
-      setActiveVideoId(visibleVideos[0].id);
+      userWantsPlayRef.current = true;
+      setActiveVideoId(activeQueue[0].id);
     } else {
+      userWantsPlayRef.current = false;
       setIsPlaying(false);
     }
-  }, [settings.repeatMode, visibleVideos, activeVideoId]);
+  }, [sleepTimerMode, handleExplicitPause, showToast, settings.repeatMode, activeQueue, activeVideoId]);
+
+  const handleRemoveVideoFromLibrary = useCallback(
+    async (id: string) => {
+      if (activeVideoId === id) {
+        const idx = activeQueue.findIndex((v) => v.id === id);
+        const replacement =
+          activeQueue.length > 1
+            ? activeQueue[(idx + 1) % activeQueue.length]
+            : null;
+        if (replacement && replacement.id !== id) {
+          setActiveVideoId(replacement.id);
+        } else {
+          handleExplicitPause();
+          setActiveVideoId(null);
+          setActiveObjectUrl(null);
+        }
+      }
+      await deleteVideoById(id);
+      removeVideoFromAllReferences(id);
+      await reloadVideosFromDB();
+      showToast('Removed video from library.');
+    },
+    [activeVideoId, activeQueue, handleExplicitPause, removeVideoFromAllReferences, reloadVideosFromDB, showToast]
+  );
+
+  const handleRenameVideo = useCallback(
+    async (id: string, newTitle: string) => {
+      await renameVideoRecord(id, newTitle);
+      await reloadVideosFromDB();
+      showToast(`Renamed to "${newTitle}".`);
+    },
+    [reloadVideosFromDB, showToast]
+  );
 
   const handleRequestPiP = useCallback(async () => {
     const el = videoElRef.current as (HTMLVideoElement & {
@@ -351,73 +642,49 @@ export default function App() {
     }
   }, [showToast]);
 
+  // Enforce Media Session API, Wake Lock, silent audio keep-alive & background resume
+  const { syncMediaSession, startSilentKeepAlive, acquireWakeLock, releaseWakeLock } =
+    useBackgroundPlayback({
+      videoRef: videoElRef,
+      activeVideo,
+      isPlaying,
+      userWantsPlayRef,
+      onSkip: handleSkip,
+      onSeek: handleSeek,
+      onExplicitPause: handleExplicitPause,
+      onExplicitPlay: handleExplicitPlay,
+    });
+
+  // Request Screen Wake Lock while blackout lock overlay is active so Android doesn't suspend session
+  useEffect(() => {
+    if (blackoutOpen) {
+      void acquireWakeLock();
+      const handleVisibility = () => {
+        if (document.visibilityState === 'visible') {
+          void acquireWakeLock();
+        }
+      };
+      document.addEventListener('visibilitychange', handleVisibility);
+      return () => {
+        document.removeEventListener('visibilitychange', handleVisibility);
+        if (!userWantsPlayRef.current) {
+          void releaseWakeLock();
+        }
+      };
+    }
+  }, [blackoutOpen, acquireWakeLock, releaseWakeLock]);
+
   // Auto-play when switching tracks
   useEffect(() => {
     const el = videoElRef.current;
     if (!el || !activeObjectUrl) return;
     el.load();
-    void el.play().catch(() => {
-      // Browser may block autoplay before user gesture
-    });
-  }, [activeObjectUrl]);
-
-  // Media Session API for real Samsung A30 / Android lock-screen notifications
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    if (!activeVideo) {
-      navigator.mediaSession.metadata = null;
-      return;
-    }
-
-    const artwork: MediaImage[] = activeVideo.thumbnailDataUrl
-      ? [{ src: activeVideo.thumbnailDataUrl, sizes: '480x270', type: 'image/jpeg' }]
-      : [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }];
-
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: activeVideo.title,
-        artist: activeVideo.folderName,
-        album: 'CineLock Offline',
-        artwork,
+    if (userWantsPlayRef.current) {
+      void el.play().catch(() => {
+        // Browser may block autoplay before user gesture
       });
-    } catch {
-      // Ignore metadata errors on older WebViews
     }
-
-    const safeSet = (
-      action: MediaSessionAction,
-      handler: MediaSessionActionHandler | null
-    ) => {
-      try {
-        navigator.mediaSession.setActionHandler(action, handler);
-      } catch {
-        // Action unsupported
-      }
-    };
-
-    safeSet('play', () => void videoElRef.current?.play());
-    safeSet('pause', () => videoElRef.current?.pause());
-    safeSet('previoustrack', () => handleSkip(-1));
-    safeSet('nexttrack', () => handleSkip(1));
-    safeSet('seekto', (details) => {
-      if (details.seekTime !== undefined) {
-        handleSeek(details.seekTime);
-      }
-    });
-    safeSet('seekbackward', (details) => {
-      const offset = details.seekOffset ?? 10;
-      handleSeek((videoElRef.current?.currentTime ?? 0) - offset);
-    });
-    safeSet('seekforward', (details) => {
-      const offset = details.seekOffset ?? 10;
-      handleSeek((videoElRef.current?.currentTime ?? 0) + offset);
-    });
-  }, [activeVideo, handleSkip, handleSeek]);
-
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-  }, [isPlaying]);
+  }, [activeObjectUrl]);
 
   // Folder & File Import Flows
   const handleIncludeFolder = useCallback(async () => {
@@ -655,7 +922,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-black text-[#F2F4F8]">
+    <div className="min-h-screen bg-[#F4F6FA] text-slate-900 transition-colors duration-200 dark:bg-black dark:text-[#F2F4F8]">
       {/* Hidden native pickers for offline local file & folder access */}
       <input
         ref={folderInputRef}
@@ -686,13 +953,37 @@ export default function App() {
       <video
         ref={videoElRef}
         src={activeObjectUrl ?? undefined}
+        preload="auto"
         playsInline
         muted={isMuted}
         disableRemotePlayback={settings.externalCutoffEnabled}
         controls={false}
         onClick={handleTogglePlay}
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
+        onPlay={() => {
+          setIsPlaying(true);
+          startSilentKeepAlive();
+          void acquireWakeLock();
+          syncMediaSession();
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
+        }}
+        onPause={(e) => {
+          const el = e.currentTarget;
+          // If Android WebView auto-paused while hidden/screen-locked without user pausing, resume it
+          if (document.visibilityState === 'hidden' && userWantsPlayRef.current && !el.ended) {
+            window.setTimeout(() => {
+              if (userWantsPlayRef.current && el.paused && !el.ended) {
+                void el.play().catch(() => {});
+              }
+            }, 80);
+            return;
+          }
+          setIsPlaying(false);
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'paused';
+          }
+        }}
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
           setCurrentTime(el.currentTime);
@@ -705,7 +996,7 @@ export default function App() {
             try {
               navigator.mediaSession.setPositionState({
                 duration: el.duration,
-                playbackRate: el.playbackRate,
+                playbackRate: el.playbackRate || 1,
                 position: Math.min(el.currentTime, el.duration),
               });
             } catch {
@@ -718,6 +1009,7 @@ export default function App() {
           if (Number.isFinite(dur) && dur > 0) {
             setDuration(dur);
           }
+          syncMediaSession();
         }}
         onEnded={handleEnded}
         style={slotStyle}
@@ -725,33 +1017,43 @@ export default function App() {
       />
 
       {/* Strict 3-Zone Top Header */}
-      <header className="sticky top-0 z-30 border-b border-[#222734] bg-black/90 backdrop-blur-md pt-safe">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md transition-colors duration-200 pt-safe dark:border-[#222734] dark:bg-black/90">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
-          {/* Zone 1: Single-element wordmark */}
+          {/* Zone 1: Brand icon + wordmark */}
           <button
             type="button"
             onClick={() => setView('library')}
-            className="font-display text-lg font-semibold tracking-tight text-[#F2F4F8] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 font-display text-lg font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-[#F2F4F8]"
           >
-            CineLock
+            <BrandMark size={26} />
+            <span>CineLock</span>
           </button>
 
           {/* Zone 2: Clean single-line text nav links */}
-          <nav className="hidden items-center gap-6 text-sm font-medium text-[#94A0B4] md:flex">
+          <nav className="hidden items-center gap-6 text-sm font-medium text-slate-600 md:flex dark:text-[#94A0B4]">
             <button
               type="button"
               onClick={() => setView('library')}
-              className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#F2F4F8] ${
-                view === 'library' ? 'text-[#22D3EE]' : ''
+              className={`whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 dark:hover:text-[#F2F4F8] ${
+                view === 'library' ? 'text-[#0891B2] dark:text-[#22D3EE]' : ''
               }`}
             >
               Library
             </button>
             <button
               type="button"
+              onClick={() => setView('playlists')}
+              className={`whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 dark:hover:text-[#F2F4F8] ${
+                view === 'playlists' ? 'text-[#0891B2] dark:text-[#22D3EE]' : ''
+              }`}
+            >
+              Playlists
+            </button>
+            <button
+              type="button"
               onClick={() => setView('player')}
-              className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#F2F4F8] ${
-                view === 'player' ? 'text-[#22D3EE]' : ''
+              className={`whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 dark:hover:text-[#F2F4F8] ${
+                view === 'player' ? 'text-[#0891B2] dark:text-[#22D3EE]' : ''
               }`}
             >
               Player
@@ -759,15 +1061,15 @@ export default function App() {
             <button
               type="button"
               onClick={handleOpenLockDisplay}
-              className="whitespace-nowrap shrink-0 transition-colors hover:text-[#F2F4F8]"
+              className="whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 dark:hover:text-[#F2F4F8]"
             >
               Lock Display
             </button>
             <button
               type="button"
               onClick={() => setView('settings')}
-              className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#F2F4F8] ${
-                view === 'settings' ? 'text-[#22D3EE]' : ''
+              className={`whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 dark:hover:text-[#F2F4F8] ${
+                view === 'settings' ? 'text-[#0891B2] dark:text-[#22D3EE]' : ''
               }`}
             >
               Settings
@@ -780,7 +1082,7 @@ export default function App() {
               type="button"
               onClick={() => setManageOpen(true)}
               aria-label="Add or exclude folders and videos"
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#22D3EE] px-4 text-xs font-semibold text-black transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0891B2] px-4 text-xs font-semibold text-white transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 dark:bg-[#22D3EE] dark:text-black"
             >
               <Plus className="h-4 w-4" />
               Add
@@ -798,39 +1100,78 @@ export default function App() {
             isPlaying={isPlaying}
             isImporting={isImporting}
             importProgress={importProgress}
-            onSelectVideo={handleSelectVideo}
-            onExcludeVideo={(id) => {
-              excludeVideoId(id);
-              showToast('Video excluded. Restore anytime in Settings.');
-            }}
+            onSelectVideo={handleSelectFromLibrary}
+            onLongPressVideo={(video) => setActionSheetVideo(video)}
             onOpenManage={() => setManageOpen(true)}
             onIncludeFolder={() => void handleIncludeFolder()}
             onIncludeVideos={handleIncludeVideos}
           />
         )}
 
+        {view === 'playlists' && (
+          <PlaylistsView
+            playlists={settings.playlists}
+            videos={allVideos}
+            activePlaylistId={settings.activePlaylistId}
+            activeVideoId={activeVideoId}
+            onCreatePlaylist={(name) => {
+              const pl = createPlaylist(name);
+              if (pl) showToast(`Created playlist "${pl.name}".`);
+            }}
+            onRenamePlaylist={(id, name) => {
+              renamePlaylist(id, name);
+              showToast(`Renamed playlist to "${name}".`);
+            }}
+            onDeletePlaylist={(id) => {
+              deletePlaylist(id);
+              showToast('Deleted playlist.');
+            }}
+            onAddVideoToPlaylist={(playlistId, videoId) => {
+              addVideoToPlaylist(playlistId, videoId);
+              showToast('Added video to playlist.');
+            }}
+            onRemoveVideoFromPlaylist={(playlistId, videoId) => {
+              removeVideoFromPlaylist(playlistId, videoId);
+              showToast('Removed video from playlist.');
+            }}
+            onReorderPlaylist={reorderPlaylistVideos}
+            onPlayFromPlaylist={handlePlayFromPlaylist}
+          />
+        )}
+
         {view === 'player' && (
           <PlayerView
             video={activeVideo}
-            queue={visibleVideos}
+            queue={activeQueue}
+            queueLabel={activeQueueLabel}
             isPlaying={isPlaying}
             isMuted={isMuted}
             currentTime={currentTime}
             duration={duration}
             repeatMode={settings.repeatMode}
+            shuffleEnabled={settings.shuffleEnabled}
+            sleepTimerMode={sleepTimerMode}
+            sleepRemainingSec={sleepRemainingSec}
             audioOnlyMode={settings.audioOnlyMode}
             lockScreenMiniEnabled={settings.lockScreenMiniEnabled}
             canPiP={canPiP}
             onBack={() => setView('library')}
-            onSelectVideo={handleSelectVideo}
+            onSelectVideo={(video) => handleSelectVideo(video)}
             onTogglePlay={handleTogglePlay}
             onToggleMute={() => setIsMuted((m) => !m)}
             onPrev={() => handleSkip(-1)}
             onNext={() => handleSkip(1)}
+            onSeekRelative={handleSeekRelative}
             onCycleRepeat={cycleRepeatMode}
+            onToggleShuffle={() => {
+              toggleShuffle();
+              showToast(!settings.shuffleEnabled ? 'Shuffle on.' : 'Shuffle off.');
+            }}
+            onOpenSleepTimer={() => setSleepTimerOpen(true)}
             onToggleAudioOnly={() => update({ audioOnlyMode: !settings.audioOnlyMode })}
             onSeek={handleSeek}
             onOpenLockDisplay={handleOpenLockDisplay}
+            onOpenBlackout={() => setBlackoutOpen(true)}
             onRequestPiP={() => void handleRequestPiP()}
             videoSlotRef={playerSlotRef}
           />
@@ -840,6 +1181,8 @@ export default function App() {
           <SettingsView
             settings={settings}
             allVideos={allVideos}
+            systemPrefersDark={systemPrefersDark}
+            onChangeThemeMode={(themeMode) => update({ themeMode })}
             onToggleExternalCutoff={(enabled) => {
               update({ externalCutoffEnabled: enabled });
               showToast(
@@ -868,12 +1211,12 @@ export default function App() {
       </main>
 
       {/* Mobile Floating + Button on Library */}
-      {view === 'library' && (
+      {view === 'library' && !blackoutOpen && (
         <button
           type="button"
           onClick={() => setManageOpen(true)}
           aria-label="Add or exclude folders and videos"
-          className={`fixed right-4 z-30 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#22D3EE] text-black shadow-lg shadow-black/50 transition-transform active:scale-95 sm:hidden ${
+          className={`fixed right-4 z-30 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#0891B2] text-white shadow-lg shadow-black/25 transition-transform active:scale-95 dark:bg-[#22D3EE] dark:text-black dark:shadow-black/50 sm:hidden ${
             activeVideo ? 'bottom-[132px]' : 'bottom-20'
           }`}
         >
@@ -882,15 +1225,15 @@ export default function App() {
       )}
 
       {/* Persistent Background Mini-Player Bar (when browsing Library or Settings) */}
-      {activeVideo && view !== 'player' && !lockScreenOpen && (
-        <div className="fixed bottom-14 left-0 right-0 z-30 border-t border-[#222734] bg-[#0D0F14]/95 backdrop-blur-md md:bottom-0">
+      {activeVideo && view !== 'player' && !lockScreenOpen && !blackoutOpen && (
+        <div className="fixed bottom-14 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md transition-colors duration-200 dark:border-[#222734] dark:bg-[#0D0F14]/95 md:bottom-0">
           <div className="mx-auto flex h-16 max-w-7xl items-center gap-3 px-4 sm:px-6 lg:px-8">
             <button
               type="button"
               onClick={() => setView('player')}
               className="flex min-w-0 flex-1 items-center gap-3 text-left"
             >
-              <div className="h-10 w-16 shrink-0 overflow-hidden rounded-lg bg-black">
+              <div className="h-10 w-16 shrink-0 overflow-hidden rounded-lg bg-slate-900 dark:bg-black">
                 {activeVideo.thumbnailDataUrl ? (
                   <img
                     src={activeVideo.thumbnailDataUrl}
@@ -904,31 +1247,30 @@ export default function App() {
                 )}
               </div>
               <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-[#F2F4F8]">
+                <div className="truncate text-sm font-semibold text-slate-900 dark:text-[#F2F4F8]">
                   {activeVideo.title}
                 </div>
-                <div className="truncate text-xs text-[#94A0B4]">
+                <div className="truncate text-xs text-slate-600 dark:text-[#94A0B4]">
                   {activeVideo.folderName} · Background audio
                 </div>
               </div>
             </button>
 
             <div className="flex items-center gap-1 shrink-0">
-              {settings.lockScreenMiniEnabled && (
-                <button
-                  type="button"
-                  onClick={handleOpenLockDisplay}
-                  aria-label="Open Lock Screen Mini Display"
-                  className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[#94A0B4] hover:bg-[#151821] hover:text-[#22D3EE]"
-                >
-                  <Lock className="h-4 w-4" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setBlackoutOpen(true)}
+                aria-label="Black out screen while playing"
+                title="Screen Lock / Blackout"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 hover:text-[#0891B2] dark:text-[#94A0B4] dark:hover:bg-[#151821] dark:hover:text-[#22D3EE]"
+              >
+                <Lock className="h-4 w-4" />
+              </button>
               <button
                 type="button"
                 onClick={() => handleSkip(-1)}
                 aria-label="Previous video"
-                className="hidden min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[#F2F4F8] hover:bg-[#151821] sm:flex"
+                className="hidden min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-900 hover:bg-slate-100 dark:text-[#F2F4F8] dark:hover:bg-[#151821] sm:flex"
               >
                 <SkipBack className="h-5 w-5" />
               </button>
@@ -936,7 +1278,7 @@ export default function App() {
                 type="button"
                 onClick={handleTogglePlay}
                 aria-label={isPlaying ? 'Pause' : 'Play'}
-                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl bg-[#22D3EE] text-black"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl bg-[#0891B2] text-white dark:bg-[#22D3EE] dark:text-black"
               >
                 {isPlaying ? (
                   <Pause className="h-5 w-5 fill-current" />
@@ -948,7 +1290,7 @@ export default function App() {
                 type="button"
                 onClick={() => handleSkip(1)}
                 aria-label="Next video"
-                className="hidden min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[#F2F4F8] hover:bg-[#151821] sm:flex"
+                className="hidden min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-900 hover:bg-slate-100 dark:text-[#F2F4F8] dark:hover:bg-[#151821] sm:flex"
               >
                 <SkipForward className="h-5 w-5" />
               </button>
@@ -960,14 +1302,16 @@ export default function App() {
       {/* Mobile Bottom Tab Bar (Thumb Zone) */}
       <nav
         aria-label="Primary"
-        className="fixed bottom-0 left-0 right-0 z-30 border-t border-[#222734] bg-black/95 backdrop-blur-md pb-safe md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md transition-colors duration-200 pb-safe dark:border-[#222734] dark:bg-black/95 md:hidden"
       >
         <div className="grid h-14 grid-cols-4 items-center">
           <button
             type="button"
             onClick={() => setView('library')}
             className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              view === 'library' ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
+              view === 'library'
+                ? 'text-[#0891B2] dark:text-[#22D3EE]'
+                : 'text-slate-500 dark:text-[#94A0B4]'
             }`}
           >
             <Library className="h-5 w-5" />
@@ -975,9 +1319,23 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setView('playlists')}
+            className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+              view === 'playlists'
+                ? 'text-[#0891B2] dark:text-[#22D3EE]'
+                : 'text-slate-500 dark:text-[#94A0B4]'
+            }`}
+          >
+            <ListMusic className="h-5 w-5" />
+            Playlists
+          </button>
+          <button
+            type="button"
             onClick={() => setView('player')}
             className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              view === 'player' ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
+              view === 'player'
+                ? 'text-[#0891B2] dark:text-[#22D3EE]'
+                : 'text-slate-500 dark:text-[#94A0B4]'
             }`}
           >
             <TvMinimalPlay className="h-5 w-5" />
@@ -985,19 +1343,11 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={handleOpenLockDisplay}
-            className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              lockScreenOpen ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
-            }`}
-          >
-            <Lock className="h-5 w-5" />
-            Lock
-          </button>
-          <button
-            type="button"
             onClick={() => setView('settings')}
             className={`flex h-full flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
-              view === 'settings' ? 'text-[#22D3EE]' : 'text-[#94A0B4]'
+              view === 'settings'
+                ? 'text-[#0891B2] dark:text-[#22D3EE]'
+                : 'text-slate-500 dark:text-[#94A0B4]'
             }`}
           >
             <SettingsIcon className="h-5 w-5" />
@@ -1014,18 +1364,58 @@ export default function App() {
           currentTime={currentTime}
           duration={duration}
           repeatMode={settings.repeatMode}
+          shuffleEnabled={settings.shuffleEnabled}
+          sleepTimerMode={sleepTimerMode}
+          sleepRemainingSec={sleepRemainingSec}
           audioOnlyMode={settings.audioOnlyMode}
           canPiP={canPiP}
           onTogglePlay={handleTogglePlay}
           onPrev={() => handleSkip(-1)}
           onNext={() => handleSkip(1)}
+          onSeekRelative={handleSeekRelative}
           onCycleRepeat={cycleRepeatMode}
+          onToggleShuffle={toggleShuffle}
+          onOpenSleepTimer={() => setSleepTimerOpen(true)}
           onSeek={handleSeek}
           onRequestPiP={() => void handleRequestPiP()}
           onUnlock={() => setLockScreenOpen(false)}
           videoSlotRef={lockSlotRef}
         />
       )}
+
+      {/* Long-Press Video Action Sheet */}
+      <VideoActionSheet
+        video={actionSheetVideo}
+        playlists={settings.playlists}
+        onClose={() => setActionSheetVideo(null)}
+        onPlay={handleSelectFromLibrary}
+        onAddToPlaylist={(playlistId, videoId) => {
+          addVideoToPlaylist(playlistId, videoId);
+          showToast('Added to playlist.');
+        }}
+        onCreatePlaylistAndAdd={(name, videoId) => {
+          const pl = createPlaylist(name, [videoId]);
+          if (pl) showToast(`Added to new playlist "${pl.name}".`);
+        }}
+        onRenameVideo={(id, title) => void handleRenameVideo(id, title)}
+        onExcludeVideo={(id) => {
+          excludeVideoId(id);
+          showToast('Video hidden. Restore anytime in Settings.');
+        }}
+        onRemoveVideo={(id) => void handleRemoveVideoFromLibrary(id)}
+      />
+
+      {/* Sleep Timer Modal */}
+      <SleepTimerModal
+        open={sleepTimerOpen}
+        mode={sleepTimerMode}
+        remainingSec={sleepRemainingSec}
+        onSelect={handleSelectSleepTimer}
+        onClose={() => setSleepTimerOpen(false)}
+      />
+
+      {/* Pure #000000 AMOLED Screen Blackout Overlay */}
+      <BlackoutOverlay active={blackoutOpen} onUnlock={() => setBlackoutOpen(false)} />
 
       {/* + Add / Exclude Management Modal */}
       <ManageLibraryModal
@@ -1046,15 +1436,15 @@ export default function App() {
       />
 
       {/* Offline state notice (real navigator.onLine state) */}
-      {!isOnline && !lockScreenOpen && (
-        <div className="fixed left-4 bottom-20 z-40 rounded-lg border border-[#222734] bg-[#0D0F14] px-3 py-1.5 text-xs text-[#94A0B4] md:bottom-4">
+      {!isOnline && !lockScreenOpen && !blackoutOpen && (
+        <div className="fixed left-4 bottom-20 z-40 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600 shadow-sm dark:border-[#222734] dark:bg-[#0D0F14] dark:text-[#94A0B4] md:bottom-4">
           Offline mode — playing from local storage
         </div>
       )}
 
       {/* Feedback Toast */}
-      {toastMessage && (
-        <div className="fixed left-1/2 top-16 z-50 -translate-x-1/2 rounded-xl border border-[#222734] bg-[#151821] px-4 py-2.5 text-xs font-medium text-[#F2F4F8] shadow-xl whitespace-nowrap">
+      {toastMessage && !blackoutOpen && (
+        <div className="fixed left-1/2 top-16 z-50 -translate-x-1/2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-medium text-slate-900 shadow-xl whitespace-nowrap dark:border-[#222734] dark:bg-[#151821] dark:text-[#F2F4F8]">
           {toastMessage}
         </div>
       )}

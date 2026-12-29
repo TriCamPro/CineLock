@@ -1,6 +1,18 @@
 export type RepeatMode = 'off' | 'all' | 'one';
 
-export type AppView = 'library' | 'player' | 'queue' | 'settings';
+export type ThemeMode = 'system' | 'dark' | 'light';
+
+export type AppView = 'library' | 'playlists' | 'player' | 'settings';
+
+export type SleepTimerMode = 'off' | '15' | '30' | '60' | 'end_of_video';
+
+export interface Playlist {
+  id: string;
+  name: string;
+  videoIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface VideoRecord {
   id: string;
@@ -37,9 +49,13 @@ export interface AppSettings {
   includedVideoIds: string[];
   excludedFolders: string[];
   excludedVideoIds: string[];
+  playlists: Playlist[];
+  activePlaylistId: string | null;
   lastPlayedVideoId: string | null;
   repeatMode: RepeatMode;
+  shuffleEnabled: boolean;
   audioOnlyMode: boolean;
+  themeMode: ThemeMode;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -51,7 +67,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   includedVideoIds: [],
   excludedFolders: [],
   excludedVideoIds: [],
+  playlists: [],
+  activePlaylistId: null,
   lastPlayedVideoId: null,
   repeatMode: 'off',
+  shuffleEnabled: false,
   audioOnlyMode: false,
+  themeMode: 'system',
 };
