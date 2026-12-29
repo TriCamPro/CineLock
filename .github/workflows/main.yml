@@ -32,9 +32,11 @@ jobs:
       - name: Create Android APK
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
-          npx cap init "MyVibeApp" "com.vibe.app" --web-dir=dist
+          npx cap init "CineLock" "com.cinelock.player" --web-dir=dist
           npx cap add android
           npx cap sync android
+          node scripts/apply-android-icons.mjs
+          node scripts/configure-android-native.mjs
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug

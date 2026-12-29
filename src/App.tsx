@@ -128,23 +128,31 @@ export default function App() {
   }, [toastMessage]);
 
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return true;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    try {
+      if (typeof window === 'undefined' || !window.matchMedia) return true;
+      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    } catch {
+      return true;
+    }
   });
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mql = window.matchMedia('(prefers-color-scheme: dark)');
-    const handleChange = (event: MediaQueryListEvent) => {
-      setSystemPrefersDark(event.matches);
-    };
-    setSystemPrefersDark(mql.matches);
-    if (mql.addEventListener) {
-      mql.addEventListener('change', handleChange);
-      return () => mql.removeEventListener('change', handleChange);
+    try {
+      if (typeof window === 'undefined' || !window.matchMedia) return;
+      const mql = window.matchMedia('(prefers-color-scheme: dark)');
+      const handleChange = (event: MediaQueryListEvent) => {
+        setSystemPrefersDark(event.matches);
+      };
+      setSystemPrefersDark(mql.matches);
+      if (mql.addEventListener) {
+        mql.addEventListener('change', handleChange);
+        return () => mql.removeEventListener('change', handleChange);
+      }
+      mql.addListener(handleChange);
+      return () => mql.removeListener(handleChange);
+    } catch {
+      return undefined;
     }
-    mql.addListener(handleChange);
-    return () => mql.removeListener(handleChange);
   }, []);
 
   const isDarkTheme =
@@ -154,21 +162,29 @@ export default function App() {
 
   // Sync AMOLED Dark Mode vs Light Mode on <html> and browser theme-color
   useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle('dark', isDarkTheme);
-    root.classList.toggle('light', !isDarkTheme);
-    const bg = isDarkTheme ? '#000000' : '#F4F6FA';
-    root.style.backgroundColor = bg;
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', bg);
+    try {
+      const root = document.documentElement;
+      root.classList.toggle('dark', isDarkTheme);
+      root.classList.toggle('light', !isDarkTheme);
+      const bg = isDarkTheme ? '#000000' : '#F4F6FA';
+      root.style.backgroundColor = bg;
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) {
+        metaTheme.setAttribute('content', bg);
+      }
+    } catch {
+      // Ignore DOM sync errors
     }
   }, [isDarkTheme]);
 
   const reloadVideosFromDB = useCallback(async () => {
-    const records = await getAllVideoRecords();
-    records.sort((a, b) => a.title.localeCompare(b.title));
-    setAllVideos(records);
+    try {
+      const records = await getAllVideoRecords();
+      records.sort((a, b) => a.title.localeCompare(b.title));
+      setAllVideos(records);
+    } catch {
+      setAllVideos([]);
+    }
   }, []);
 
   // Load persisted video records on mount
@@ -447,7 +463,11 @@ export default function App() {
     videoElRef.current?.pause();
     setIsPlaying(false);
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      navigator.mediaSession.playbackState = 'paused';
+      try {
+        navigator.mediaSession.playbackState = 'paused';
+      } catch {
+        // Ignore restricted WebView error
+      }
     }
   }, []);
 
@@ -551,6 +571,22 @@ export default function App() {
     [activeQueue, activeVideoId]
   );
 
+  const handlePreviousTrack = useCallback(() => {
+    const el = videoElRef.current;
+    if (el && el.currentTime > 3) {
+      handleSeek(0);
+      if (el.paused && userWantsPlayRef.current) {
+        void el.play().catch(() => {});
+      }
+      return;
+    }
+    handleSkip(-1);
+  }, [handleSeek, handleSkip]);
+
+  const handleNextTrack = useCallback(() => {
+    handleSkip(1);
+  }, [handleSkip]);
+
   const handleEnded = useCallback(() => {
     // Sleep timer: pause cleanly at end of current video
     if (sleepTimerMode === 'end_of_video') {
@@ -643,17 +679,24 @@ export default function App() {
   }, [showToast]);
 
   // Enforce Media Session API, Wake Lock, silent audio keep-alive & background resume
-  const { syncMediaSession, startSilentKeepAlive, acquireWakeLock, releaseWakeLock } =
-    useBackgroundPlayback({
-      videoRef: videoElRef,
-      activeVideo,
-      isPlaying,
-      userWantsPlayRef,
-      onSkip: handleSkip,
-      onSeek: handleSeek,
-      onExplicitPause: handleExplicitPause,
-      onExplicitPlay: handleExplicitPlay,
-    });
+  const {
+    syncMediaSession,
+    syncPositionState,
+    setPlaybackState,
+    startSilentKeepAlive,
+    acquireWakeLock,
+    releaseWakeLock,
+  } = useBackgroundPlayback({
+    videoRef: videoElRef,
+    activeVideo,
+    isPlaying,
+    userWantsPlayRef,
+    onPreviousTrack: handlePreviousTrack,
+    onNextTrack: handleNextTrack,
+    onSeek: handleSeek,
+    onExplicitPause: handleExplicitPause,
+    onExplicitPlay: handleExplicitPlay,
+  });
 
   // Request Screen Wake Lock while blackout lock overlay is active so Android doesn't suspend session
   useEffect(() => {
@@ -964,9 +1007,8 @@ export default function App() {
           startSilentKeepAlive();
           void acquireWakeLock();
           syncMediaSession();
-          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
-          }
+          setPlaybackState('playing');
+          syncPositionState();
         }}
         onPause={(e) => {
           const el = e.currentTarget;
@@ -977,32 +1019,23 @@ export default function App() {
                 void el.play().catch(() => {});
               }
             }, 80);
+            setPlaybackState('playing');
+            syncPositionState();
             return;
           }
           setIsPlaying(false);
-          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'paused';
-          }
+          setPlaybackState('paused');
+          syncPositionState();
         }}
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
           setCurrentTime(el.currentTime);
-          if (
-            typeof navigator !== 'undefined' &&
-            'mediaSession' in navigator &&
-            Number.isFinite(el.duration) &&
-            el.duration > 0
-          ) {
-            try {
-              navigator.mediaSession.setPositionState({
-                duration: el.duration,
-                playbackRate: el.playbackRate || 1,
-                position: Math.min(el.currentTime, el.duration),
-              });
-            } catch {
-              // Ignore
-            }
-          }
+          syncPositionState(el.currentTime);
+        }}
+        onSeeked={(e) => {
+          const el = e.currentTarget;
+          setCurrentTime(el.currentTime);
+          syncPositionState(el.currentTime);
         }}
         onLoadedMetadata={(e) => {
           const dur = e.currentTarget.duration;
@@ -1010,6 +1043,7 @@ export default function App() {
             setDuration(dur);
           }
           syncMediaSession();
+          syncPositionState();
         }}
         onEnded={handleEnded}
         style={slotStyle}

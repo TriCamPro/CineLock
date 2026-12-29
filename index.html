@@ -14,9 +14,9 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CineLock" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./pwa-192x192.png" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet" />
@@ -24,36 +24,36 @@
       html,
       body,
       #root {
+        background-color: #000000 !important;
+        color: #ffffff;
         margin: 0;
-        background-color: #000000;
-        color: #f2f4f8;
+        padding: 0;
+        min-height: 100%;
         color-scheme: dark;
       }
       html.light,
       html.light body,
       html.light #root {
-        background-color: #f4f6fa;
+        background-color: #f4f6fa !important;
         color: #0f172a;
         color-scheme: light;
       }
-      html.dark,
-      html.dark body,
-      html.dark #root {
-        background-color: #000000;
+      #cinelock-boot-fallback {
+        display: none;
+        min-height: 100vh;
+        background: #000000;
         color: #f2f4f8;
-        color-scheme: dark;
-      }
-      @media (prefers-color-scheme: light) {
-        html:not(.dark):not(.light),
-        html:not(.dark):not(.light) body {
-          background-color: #f4f6fa;
-          color: #0f172a;
-          color-scheme: light;
-        }
+        font-family: system-ui, -apple-system, sans-serif;
+        padding: 24px;
+        box-sizing: border-box;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
       }
     </style>
     <script>
       (function () {
+        // Apply explicit Light theme only when saved; default to pure #000000 AMOLED dark to guarantee zero white flash
         try {
           var mode = 'system';
           var raw = localStorage.getItem('cinelock_settings_v1');
@@ -63,24 +63,62 @@
               mode = parsed.themeMode;
             }
           }
-          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          var isDark = mode === 'system' ? prefersDark : mode === 'dark';
           var root = document.documentElement;
-          root.classList.toggle('dark', isDark);
-          root.classList.toggle('light', !isDark);
-          var bg = isDark ? '#000000' : '#F4F6FA';
-          root.style.backgroundColor = bg;
-          var metaTheme = document.querySelector('meta[name="theme-color"]');
-          if (metaTheme) {
-            metaTheme.setAttribute('content', bg);
+          if (mode === 'light') {
+            root.classList.remove('dark');
+            root.classList.add('light');
+            root.style.backgroundColor = '#F4F6FA';
+            var metaLight = document.querySelector('meta[name="theme-color"]');
+            if (metaLight) metaLight.setAttribute('content', '#F4F6FA');
+          } else {
+            root.classList.add('dark');
+            root.classList.remove('light');
+            root.style.backgroundColor = '#000000';
+            var metaDark = document.querySelector('meta[name="theme-color"]');
+            if (metaDark) metaDark.setAttribute('content', '#000000');
           }
         } catch (e) {}
+
+        // Global pre-React error fallback so Android WebView never stalls on a blank screen
+        function showBootFallback(msg) {
+          var rootEl = document.getElementById('root');
+          if (rootEl && rootEl.childElementCount > 0) return;
+          var fb = document.getElementById('cinelock-boot-fallback');
+          var msgEl = document.getElementById('cinelock-boot-error');
+          if (fb) fb.style.display = 'flex';
+          if (msgEl && msg) msgEl.textContent = String(msg).slice(0, 220);
+        }
+
+        window.addEventListener('error', function (ev) {
+          showBootFallback(ev && ev.message ? ev.message : 'Unable to load app resources.');
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason ? (ev.reason.message || ev.reason) : '';
+          if (reason) {
+            showBootFallback(reason);
+          }
+        });
       })();
     </script>
   </head>
-  <body class="bg-[#F4F6FA] text-slate-900 dark:bg-black dark:text-[#F2F4F8] antialiased selection:bg-[#22D3EE]/30">
+  <body class="bg-black text-[#F2F4F8] antialiased selection:bg-[#22D3EE]/30">
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <div id="cinelock-boot-fallback" role="alert">
+      <div style="max-width:340px;">
+        <h1 style="font-size:20px;font-weight:600;margin:0 0 8px;">CineLock</h1>
+        <p style="font-size:14px;color:#94a0b4;margin:0 0 16px;line-height:1.5;">
+          Something prevented the player from starting. Tap reload to try again.
+        </p>
+        <p id="cinelock-boot-error" style="font-size:12px;color:#647084;margin:0 0 20px;word-break:break-word;"></p>
+        <button
+          type="button"
+          onclick="window.location.reload()"
+          style="min-height:44px;padding:0 24px;border:none;border-radius:12px;background:#22d3ee;color:#000000;font-size:14px;font-weight:600;cursor:pointer;"
+        >
+          Reload CineLock
+        </button>
+      </div>
+    </div>
+    <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>
-

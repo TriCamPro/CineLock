@@ -21,21 +21,29 @@ interface StoredHandleEntry {
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_VIDEOS)) {
-        db.createObjectStore(STORE_VIDEOS, { keyPath: 'id' });
+    try {
+      if (typeof indexedDB === 'undefined' || !indexedDB) {
+        reject(new Error('IndexedDB unavailable'));
+        return;
       }
-      if (!db.objectStoreNames.contains(STORE_BLOBS)) {
-        db.createObjectStore(STORE_BLOBS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_HANDLES)) {
-        db.createObjectStore(STORE_HANDLES, { keyPath: 'id' });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE_VIDEOS)) {
+          db.createObjectStore(STORE_VIDEOS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_BLOBS)) {
+          db.createObjectStore(STORE_BLOBS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_HANDLES)) {
+          db.createObjectStore(STORE_HANDLES, { keyPath: 'id' });
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
@@ -157,33 +165,41 @@ export async function saveVideoRecordAndBlob(
 }
 
 export async function deleteVideoById(id: string): Promise<void> {
-  const db = await openDatabase();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_VIDEOS, STORE_BLOBS], 'readwrite');
-    tx.objectStore(STORE_VIDEOS).delete(id);
-    tx.objectStore(STORE_BLOBS).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    const db = await openDatabase();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_VIDEOS, STORE_BLOBS], 'readwrite');
+      tx.objectStore(STORE_VIDEOS).delete(id);
+      tx.objectStore(STORE_BLOBS).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore when storage is restricted in WebView
+  }
 }
 
 export async function renameVideoRecord(id: string, newTitle: string): Promise<void> {
   const trimmed = newTitle.trim();
   if (!trimmed) return;
-  const db = await openDatabase();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_VIDEOS, 'readwrite');
-    const store = tx.objectStore(STORE_VIDEOS);
-    const getReq = store.get(id);
-    getReq.onsuccess = () => {
-      const record = getReq.result as VideoRecord | undefined;
-      if (record) {
-        store.put({ ...record, title: trimmed });
-      }
-    };
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  try {
+    const db = await openDatabase();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_VIDEOS, 'readwrite');
+      const store = tx.objectStore(STORE_VIDEOS);
+      const getReq = store.get(id);
+      getReq.onsuccess = () => {
+        const record = getReq.result as VideoRecord | undefined;
+        if (record) {
+          store.put({ ...record, title: trimmed });
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore when storage is restricted in WebView
+  }
 }
 
 export async function saveDirectoryHandle(

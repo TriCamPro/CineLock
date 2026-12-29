@@ -11,13 +11,17 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsInstalled(isStandalone);
+    try {
+      const isStandalone =
+        Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+        (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+      setIsInstalled(isStandalone);
 
-    const ua = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(ua));
+      const ua = (window.navigator.userAgent || '').toLowerCase();
+      setIsIOS(/iphone|ipad|ipod/.test(ua));
+    } catch {
+      // Ignore on restricted WebViews
+    }
 
     const handleBeforeInstall = (event: Event) => {
       event.preventDefault();
