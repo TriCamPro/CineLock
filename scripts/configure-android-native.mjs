@@ -124,3 +124,24 @@ public class MainActivity extends BridgeActivity {
   fs.writeFileSync(mainActivityPath, mainActivitySource);
   console.log(`Updated ${mainActivityPath} with Color.BLACK WebView and safe media settings`);
 }
+
+// 4. Ensure AndroidManifest.xml includes POST_NOTIFICATIONS and WAKE_LOCK for media controls
+const manifestPath = path.join(ANDROID_DIR, 'app', 'src', 'main', 'AndroidManifest.xml');
+if (fs.existsSync(manifestPath)) {
+  let manifest = fs.readFileSync(manifestPath, 'utf8');
+  const requiredPerms = [
+    'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.WAKE_LOCK',
+  ];
+  const toAdd = requiredPerms
+    .filter((perm) => !manifest.includes(`android:name="${perm}"`))
+    .map((perm) => `    <uses-permission android:name="${perm}" />`);
+
+  if (toAdd.length > 0 && manifest.includes('</manifest>')) {
+    manifest = manifest.replace('</manifest>', `${toAdd.join('\n')}\n</manifest>`);
+    fs.writeFileSync(manifestPath, manifest);
+    console.log(`Added media notification permissions to ${manifestPath}`);
+  }
+}

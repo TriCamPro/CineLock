@@ -31,7 +31,7 @@ jobs:
 
       - name: Create Android APK
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          npm install @capacitor/core @capacitor/cli @capacitor/android @capgo/capacitor-media-session --legacy-peer-deps
           npx cap init "CineLock" "com.cinelock.player" --web-dir=dist
           npx cap add android
           npx cap sync android

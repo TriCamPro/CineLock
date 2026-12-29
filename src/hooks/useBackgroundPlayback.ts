@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { Capacitor } from '@capacitor/core';
+import {
+  MediaSession as NativeMediaSession,
+  type MediaSessionAction as NativeMediaSessionAction,
+} from '@capgo/capacitor-media-session';
 import type { VideoRecord } from '../types';
 
 interface WindowWithWebkitAudio extends Window {
@@ -19,6 +24,14 @@ interface UseBackgroundPlaybackOptions {
 
 let cachedFallbackArtwork: MediaImage[] | null = null;
 
+function isNativeCapacitor(): boolean {
+  try {
+    return typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
 function generateCineLockArtworkPng(size: number): string | null {
   try {
     const canvas = document.createElement('canvas');
@@ -35,7 +48,6 @@ function generateCineLockArtworkPng(size: number): string | null {
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, 512, 512);
 
-    // Subtle electric-cyan bezel ring
     const drawRoundRect = (x: number, y: number, w: number, h: number, r: number) => {
       ctx.beginPath();
       ctx.moveTo(x + r, y);
@@ -50,6 +62,7 @@ function generateCineLockArtworkPng(size: number): string | null {
       ctx.closePath();
     };
 
+    // Subtle electric-cyan bezel ring
     drawRoundRect(24, 24, 464, 464, 96);
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.24)';
     ctx.lineWidth = 6;
@@ -92,9 +105,8 @@ function generateCineLockArtworkPng(size: number): string | null {
 }
 
 /**
- * Android suppresses the system media notification if artwork URLs are missing,
- * empty, or unresolvable (e.g. relative paths in WebView/APK). Always return
- * valid data URIs or absolute URLs.
+ * Generates cached base64 PNG data-URI artwork so Android's MediaStyle
+ * notification always renders cleanly offline and inside Capacitor WebViews.
  */
 function getFallbackArtwork(): MediaImage[] {
   if (cachedFallbackArtwork && cachedFallbackArtwork.length > 0) {
@@ -111,20 +123,13 @@ function getFallbackArtwork(): MediaImage[] {
 
   if (results.length === 0 && typeof window !== 'undefined') {
     try {
-      results.push(
-        {
-          src: new URL('./pwa-192x192.png', window.location.href).href,
-          sizes: '192x192',
-          type: 'image/png',
-        },
-        {
-          src: new URL('./pwa-512x512.png', window.location.href).href,
-          sizes: '512x512',
-          type: 'image/png',
-        }
-      );
+      results.push({
+        src: new URL('./pwa-512x512.png', window.location.href).href,
+        sizes: '512x512',
+        type: 'image/png',
+      });
     } catch {
-      results.push({ src: './pwa-192x192.png', sizes: '192x192', type: 'image/png' });
+      results.push({ src: './pwa-512x512.png', sizes: '512x512', type: 'image/png' });
     }
   }
 
@@ -133,12 +138,13 @@ function getFallbackArtwork(): MediaImage[] {
 }
 
 /**
- * Keeps HTML5 <video> audio active and powers Android notification shade +
- * lock screen media controls:
- * - Never auto-pauses or mutes on visibilitychange, pagehide, or blur.
- * - Acquires Screen Wake Lock while playing (and re-acquires when returning).
- * - Maintains a silent Web Audio API node while playing to keep the audio thread alive.
- * - Always populates valid MediaMetadata artwork (data URI fallback) and live setPositionState.
+ * Bridges HTML5 <video> playback to:
+ * 1) Standard Web `navigator.mediaSession` (Chrome/PWA/Desktop/Web Preview).
+ * 2) Native Android `MediaSession` via `@capgo/capacitor-media-session`
+ *    when running inside a Capacitor APK (foreground MediaStyle notification + lock screen).
+ *
+ * Note: `@capawesome-team/capacitor-media-session` is not published on npm;
+ * `@capgo/capacitor-media-session` provides the matching native Capacitor 9 API.
  */
 export function useBackgroundPlayback({
   videoRef,
@@ -236,43 +242,82 @@ export function useBackgroundPlayback({
   }, []);
 
   const setPlaybackState = useCallback((state: MediaSessionPlaybackState) => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.playbackState = state;
-    } catch {
-      // Ignore restricted WebView mediaSession errors
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = state;
+      } catch {
+        // Ignore restricted WebView mediaSession errors
+      }
+    }
+
+    if (isNativeCapacitor()) {
+      try {
+        void NativeMediaSession.setPlaybackState({ playbackState: state }).catch(() => {});
+      } catch {
+        // Ignore native bridge failures
+      }
     }
   }, []);
 
   const syncPositionState = useCallback(
     (overridePosition?: number) => {
-      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
       const el = videoRef.current;
       if (!el || !Number.isFinite(el.duration) || el.duration <= 0) return;
+
       const rawPos = overridePosition !== undefined ? overridePosition : el.currentTime;
       const clampedPos = Math.min(Math.max(Number.isFinite(rawPos) ? rawPos : 0, 0), el.duration);
       const rate = Number.isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1;
-      try {
-        navigator.mediaSession.setPositionState({
-          duration: el.duration,
-          playbackRate: rate,
-          position: clampedPos,
-        });
-      } catch {
-        // Ignore unsupported setPositionState errors
+
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: el.duration,
+            playbackRate: rate,
+            position: clampedPos,
+          });
+        } catch {
+          // Ignore unsupported setPositionState errors
+        }
+      }
+
+      if (isNativeCapacitor()) {
+        try {
+          void NativeMediaSession.setPositionState({
+            duration: el.duration,
+            playbackRate: rate,
+            position: clampedPos,
+          }).catch(() => {});
+        } catch {
+          // Ignore native bridge failures
+        }
       }
     },
     [videoRef]
   );
 
   const syncMediaSession = useCallback(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const hasWebMediaSession = typeof navigator !== 'undefined' && 'mediaSession' in navigator;
+    const isNative = isNativeCapacitor();
 
     if (!activeVideo) {
-      try {
-        navigator.mediaSession.metadata = null;
-      } catch {
-        // Ignore
+      if (hasWebMediaSession) {
+        try {
+          navigator.mediaSession.metadata = null;
+        } catch {
+          // Ignore
+        }
+      }
+      if (isNative) {
+        try {
+          void NativeMediaSession.setMetadata({
+            title: '',
+            artist: '',
+            album: '',
+            artwork: [],
+          }).catch(() => {});
+        } catch {
+          // Ignore
+        }
       }
       setPlaybackState('none');
       return;
@@ -286,72 +331,113 @@ export function useBackgroundPlayback({
         ? activeVideo.thumbnailDataUrl
         : null;
 
+    // Pass video thumbnail alone when valid (Capacitor's Android plugin keeps the last artwork entry)
     const artwork: MediaImage[] = validThumb
-      ? [
-          { src: validThumb, sizes: '480x270', type: 'image/jpeg' },
-          ...getFallbackArtwork(),
-        ]
+      ? [{ src: validThumb, sizes: '480x270', type: 'image/jpeg' }]
       : getFallbackArtwork();
 
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: activeVideo.title || 'CineLock Video',
-        artist: activeVideo.folderName || 'CineLock',
-        album: 'CineLock Offline',
-        artwork,
-      });
-    } catch {
-      // Older Android WebView fallback
-    }
-
-    const safeSet = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
-      try {
-        navigator.mediaSession.setActionHandler(action, handler);
-      } catch {
-        // Unsupported action on this WebView version
-      }
+    const metadata = {
+      title: activeVideo.title || 'CineLock Video',
+      artist: activeVideo.folderName || 'CineLock',
+      album: 'CineLock Offline',
+      artwork,
     };
 
-    safeSet('play', () => {
+    if (hasWebMediaSession) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata(metadata);
+      } catch {
+        // Older Android WebView fallback
+      }
+    }
+
+    if (isNative) {
+      try {
+        void NativeMediaSession.setMetadata(metadata).catch(() => {});
+      } catch {
+        // Ignore native bridge failures
+      }
+    }
+
+    const handlePlay = () => {
       onExplicitPlay();
       setPlaybackState('playing');
       syncPositionState();
-    });
-    safeSet('pause', () => {
+    };
+    const handlePause = () => {
       onExplicitPause();
       setPlaybackState('paused');
       syncPositionState();
-    });
-    safeSet('stop', () => {
+    };
+    const handleStop = () => {
       onExplicitPause();
       setPlaybackState('paused');
       syncPositionState();
-    });
-    safeSet('previoustrack', () => {
+    };
+    const handlePrev = () => {
       onPreviousTrack();
-    });
-    safeSet('nexttrack', () => {
+    };
+    const handleNext = () => {
       onNextTrack();
-    });
-    safeSet('seekto', (details) => {
-      if (details.seekTime === undefined) return;
-      onSeek(details.seekTime);
-      syncPositionState(details.seekTime);
-    });
-    safeSet('seekbackward', (details) => {
-      const offset = details.seekOffset ?? 10;
+    };
+    const handleSeekTo = (seekTime?: number | null) => {
+      if (seekTime == null || !Number.isFinite(seekTime)) return;
+      onSeek(seekTime);
+      syncPositionState(seekTime);
+    };
+    const handleSeekBackward = (seekOffset?: number) => {
+      const offset = seekOffset ?? 10;
       const target = Math.max(0, (videoRef.current?.currentTime ?? 0) - offset);
       onSeek(target);
       syncPositionState(target);
-    });
-    safeSet('seekforward', (details) => {
+    };
+    const handleSeekForward = (seekOffset?: number) => {
       const el = videoRef.current;
-      const offset = details.seekOffset ?? 10;
+      const offset = seekOffset ?? 10;
       const maxDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
       const target = Math.min(maxDur, (el?.currentTime ?? 0) + offset);
       onSeek(target);
       syncPositionState(target);
-    });
+    };
+
+    if (hasWebMediaSession) {
+      const safeSetWeb = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, handler);
+        } catch {
+          // Unsupported action on this WebView version
+        }
+      };
+      safeSetWeb('play', handlePlay);
+      safeSetWeb('pause', handlePause);
+      safeSetWeb('stop', handleStop);
+      safeSetWeb('previoustrack', handlePrev);
+      safeSetWeb('nexttrack', handleNext);
+      safeSetWeb('seekto', (details) => handleSeekTo(details.seekTime));
+      safeSetWeb('seekbackward', (details) => handleSeekBackward(details.seekOffset));
+      safeSetWeb('seekforward', (details) => handleSeekForward(details.seekOffset));
+    }
+
+    if (isNative) {
+      const safeSetNative = (
+        action: NativeMediaSessionAction,
+        handler: (details: { action: NativeMediaSessionAction; seekTime?: number | null }) => void
+      ) => {
+        try {
+          void NativeMediaSession.setActionHandler({ action }, handler).catch(() => {});
+        } catch {
+          // Ignore native handler registration failure
+        }
+      };
+      safeSetNative('play', handlePlay);
+      safeSetNative('pause', handlePause);
+      safeSetNative('stop', handleStop);
+      safeSetNative('previoustrack', handlePrev);
+      safeSetNative('nexttrack', handleNext);
+      safeSetNative('seekto', (details) => handleSeekTo(details.seekTime));
+      safeSetNative('seekbackward', () => handleSeekBackward(10));
+      safeSetNative('seekforward', () => handleSeekForward(10));
+    }
 
     syncPositionState();
     setPlaybackState(isPlaying || userWantsPlayRef.current ? 'playing' : 'paused');
