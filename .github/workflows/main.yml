@@ -37,6 +37,29 @@ jobs:
           npx cap sync android
           node scripts/apply-android-icons.mjs
           node scripts/configure-android-native.mjs
+
+          # Ensure AndroidManifest has Foreground Service & Notification permissions
+          sed -i 's|<application|<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' android/app/src/main/AndroidManifest.xml
+
+          # Ensure AMOLED #000000 black background on startup
+          mkdir -p android/app/src/main/res/values
+          cat << 'EOF' > android/app/src/main/res/values/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+                  <item name="android:windowBackground">#000000</item>
+                  <item name="android:colorBackground">#000000</item>
+                  <item name="android:statusBarColor">#000000</item>
+                  <item name="android:navigationBarColor">#000000</item>
+              </style>
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">#000000</item>
+                  <item name="android:windowBackground">#000000</item>
+                  <item name="windowSplashScreenBackground">#000000</item>
+              </style>
+          </resources>
+          EOF
+
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
